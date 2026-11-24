@@ -63,11 +63,12 @@ CMD=(
   --config.save_dir="$OUTPUT_DIR"
 )
 if [[ "${SMOKE_TEST:-0}" == "1" ]]; then
-  # Preserve the paper's K trajectories per prompt while reducing a pilot to
-  # one globally group-complete rollout batch and one optimizer update.
+  # Exercise one rollout batch and one optimizer update on the active recipe
+  # (default: DiffusionOPSD*, v2=true; pass --config.opsd.v2=false to smoke-test
+  # canonical DiffusionOPSD).
   CMD+=(
-    --config.opsd.v2=false
     --config.debug=true
+    --config.num_epochs=1
     --config.sample.num_batches_per_epoch=1
     --config.train.gradient_accumulation_steps=1
   )
@@ -76,5 +77,11 @@ if [[ -n "$MODEL" ]]; then
   CMD+=(--config.pretrained.model="$MODEL")
 fi
 CMD+=("$@")
+
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  printf '%q ' "${CMD[@]}"
+  printf '\n'
+  exit 0
+fi
 
 "${CMD[@]}"

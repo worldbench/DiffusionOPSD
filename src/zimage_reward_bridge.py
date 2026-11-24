@@ -59,7 +59,6 @@ import torch.distributed as dist
 # --- control-protocol constants (header = int64[5] = [cmd, B, C, H, W]) ------------------------
 CMD_SHUTDOWN = 0    # policy rank is done; server exits after all policy ranks send this
 CMD_SCORE_FWD = 1   # forward-only: reward [B] (no autograd) — the scoring command used in training
-CMD_ECHO = 2        # debug/parity: server echoes the received image back bit-for-bit (no scoring)
 _HEADER_LEN = 5
 
 # --- module state (populated by make_bridge_groups; None => bridge inactive) --------------------
@@ -166,31 +165,6 @@ def bridge_reward(images01: torch.Tensor, prompts: Sequence[str]) -> torch.Tenso
     return _client_request(images01, prompts)
 
 
-@torch.no_grad()
-def bridge_echo(images01: torch.Tensor) -> torch.Tensor:
-    """DEBUG/PARITY transport-integrity probe: ship ``images01`` and receive it back UNMODIFIED from
-    the server (no scoring). ``torch.equal(images01.float().contiguous(), bridge_echo(images01))``
-    proves the NCCL P2P round-trip is bit-exact — and since the server would score exactly this
-    ``img_buf``, it isolates transport correctness from the (non-deterministic) scorer forward. Not
-    used in training; the parity test calls it to distinguish 'bridge corrupts the image' from
-    'the scorer is stochastic'."""
-    assert _GLOO_GROUP is not None and _SERVER_RANK is not None, "bridge groups not initialised"
-    if images01.dim() == 3:
-        images01 = images01.unsqueeze(0)
-    dev = images01.device
-    B, C, H, W = (int(s) for s in images01.shape)
-    header = torch.tensor([CMD_ECHO, B, C, H, W], dtype=torch.int64)
-    img = images01.detach().contiguous().float()
-    echoed = torch.empty(B, C, H, W, dtype=torch.float32, device=dev)
-    with _LOCK, torch.cuda.device(dev):
-        dist.send(header, dst=_SERVER_RANK, group=_GLOO_GROUP)
-        dist.send_object_list([[]], dst=_SERVER_RANK, group=_GLOO_GROUP,   # empty prompts: keep the
-                              device=torch.device("cpu"))                  # header->prompts->image sequence uniform
-        dist.send(img, dst=_SERVER_RANK)
-        dist.recv(echoed, src=_SERVER_RANK)
-    return echoed
-
-
 def bridge_client_shutdown() -> None:
     """Tell the server this policy rank is done, then rendezvous with all ranks on the gloo barrier.
     Called by every policy rank at the very end of training (after the final policy barrier)."""
@@ -238,7 +212,7 @@ class HeavyRewardServer:
                 if shutdowns >= n_policy:
                     break
                 continue
-            if cmd not in (CMD_SCORE_FWD, CMD_ECHO):
+            if cmd != CMD_SCORE_FWD:
                 raise ValueError(f"[zimage_reward_bridge] server got unknown cmd={cmd}")
             B, C, H, W = (int(header[i].item()) for i in range(1, 5))
             objs: List = [None]
@@ -246,11 +220,6 @@ class HeavyRewardServer:
             prompts = objs[0]
             img_buf = torch.empty(B, C, H, W, dtype=torch.float32, device=self.reward_dev)
             dist.recv(img_buf, src=src)  # default world (NCCL P2P); lands on the reward GPU
-            if cmd == CMD_ECHO:
-                # transport-integrity probe: send the received image straight back, bit-for-bit. The
-                # client's torch.equal(sent, echoed) then proves the P2P round-trip is lossless.
-                dist.send(img_buf.contiguous(), dst=src)
-                continue
             # Identical to the co-located reward path: the scorer's no-grad __call__ (hpsv3 chunks
             # internally; deqa is no-reference and ignores prompts). Same model + same pixels => the
             # SAME reward the policy rank would have computed co-located.

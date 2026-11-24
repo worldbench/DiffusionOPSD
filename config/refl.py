@@ -1,4 +1,4 @@
-"""Paper-matched ReFL configurations for the seven public evaluators."""
+"""Paper-matched ReFL configurations for the seven public evaluators and SD3.5-M Open3."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ API_PATH = ROOT / "config" / "api.py"
 PICKSCORE_DATASET = str(ROOT / "data" / "pickapic")
 DRAWBENCH_PROMPTS = str(ROOT / "data" / "drawbench" / "test.txt")
 
-REWARDS = (
+SCALAR_REWARDS = (
     "pickscore", "clipscore", "hpsv2", "aesthetic", "imagereward",
     "hpsv3", "deqa",
 )
+REWARDS = SCALAR_REWARDS + ("multi_open3",)
 
 SPEC = importlib.util.spec_from_file_location("_refl_config_api", API_PATH)
 API = importlib.util.module_from_spec(SPEC)
@@ -50,7 +51,7 @@ def _refl_block(backbone: str, reward: str, policy_world_size: int, launch_world
     actual_compute_gpu_count = launch_world_size
     return ml_collections.ConfigDict({
         "reward": reward,
-        "num_updates": 100,
+        "num_updates": 300 if reward == "multi_open3" else 100,
         "distinct_prompt_groups": 48,
         "trajectories_per_prompt": trajectories_per_prompt,
         "trajectories_per_update": trajectories_per_update,
@@ -96,10 +97,21 @@ def _refl_block(backbone: str, reward: str, policy_world_size: int, launch_world
 def _build(backbone: str, reward: str):
     if backbone not in {"sd35m", "zimage"} or reward not in REWARDS:
         raise ValueError(f"unknown ReFL config: {backbone}/{reward}")
+    if backbone == "zimage" and reward == "multi_open3":
+        raise ValueError("multi_open3 ReFL is defined only for SD3.5-M")
     policy_world, launch_world, topology = _topology(backbone, reward)
     dataset = PICKSCORE_DATASET
     if backbone == "sd35m":
-        config = API.sd3_reward_config(reward, dataset="pickscore", n_gpus=policy_world)
+        base_reward = "pickscore" if reward == "multi_open3" else reward
+        config = API.sd3_reward_config(base_reward, dataset="pickscore", n_gpus=policy_world)
+        if reward == "multi_open3":
+            # PickScore is divided by 26 in the differentiable scorer, so unit
+            # weights reproduce the paper's exact Open3 objective.
+            config.reward_fn = ml_collections.ConfigDict({
+                "pickscore": 1.0,
+                "clipscore": 1.0,
+                "hpsv2": 1.0,
+            })
         config.sample.num_steps = 10
         config.sample.eval_num_steps = 40
         config.sample.guidance_scale = 1.0
@@ -116,7 +128,8 @@ def _build(backbone: str, reward: str):
     config.refl = _refl_block(
         backbone, reward, policy_world, launch_world, topology
     )
-    config.num_epochs = int(os.environ.get("PUBLIC_NUM_UPDATES", "100"))
+    default_updates = str(config.refl.num_updates)
+    config.num_epochs = int(os.environ.get("PUBLIC_NUM_UPDATES", default_updates))
     config.sample.num_image_per_prompt = 1
     config.sample.train_batch_size = 1
     config.train.batch_size = 1
@@ -136,6 +149,10 @@ def _build(backbone: str, reward: str):
 
 def get_config(name: str):
     backbone, reward = name.split("_", 1)
+    if backbone == "sd35":
+        backbone = "sd35m"
+    if reward == "open3":
+        reward = "multi_open3"
     return _build(backbone, reward)
 
 
@@ -149,5 +166,6 @@ def _expose(backbone: str, reward: str):
 
 
 for _backbone in ("sd35m", "zimage"):
-    for _reward in REWARDS:
+    for _reward in (REWARDS if _backbone == "sd35m" else SCALAR_REWARDS):
         globals()[f"refl_{_backbone}_{_reward}"] = _expose(_backbone, _reward)
+refl_sd35m_open3 = refl_sd35m_multi_open3

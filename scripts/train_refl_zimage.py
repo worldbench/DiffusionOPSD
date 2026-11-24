@@ -119,6 +119,8 @@ def _score_images_eval(scorer, reward: str, images: torch.Tensor, prompts):
         if reward in ZIMAGE_DIFF_BRIDGE_REWARDS and runtime.zimage_heavy_diff_bridge_enabled():
             from diffusionopsd.zimage_heavy_diff_bridge import remote_heavy_reward_forward
             return remote_heavy_reward_forward(images, prompts).float()
+        if reward == "hpsv3":
+            return scorer.official_scores(images, prompts).float()
         if reward == "pickscore":
             from PIL import Image
             arrays = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
@@ -129,7 +131,7 @@ def _score_images_eval(scorer, reward: str, images: torch.Tensor, prompts):
             return scorer(pixels).float()
         if reward == "imagereward":
             return scorer(prompts, images).float()
-        if reward in {"clipscore", "hpsv2"}:
+        if reward in {"clipscore", "hpsv2", "deqa"}:
             return scorer(images, prompts).float()
         raise ValueError(f"unsupported canonical eval reward: {reward}")
 
@@ -278,6 +280,8 @@ def main(_):
     reward = str(rr.reward)
     if reward not in REWARDS:
         raise ValueError(f"unsupported ReFL reward: {reward}")
+    if reward == "multi_open3":
+        raise ValueError("multi_open3 ReFL is defined only for SD3.5-M")
     assert_output_under_allowed_remote_root(config.save_dir)
     assert_output_under_allowed_remote_root(config.logdir)
 

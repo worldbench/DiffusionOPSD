@@ -5,7 +5,7 @@
 
 # ✨ DiffusionOPSD: On-Policy Self-Distillation in Diffusion Models ✨
 
-**Reward-guided diffusion post-training through explicit, continually refreshed intermediate targets**
+**Reward-guided diffusion post-training through explicit, continually refreshed self-teachers**
 
 <p align="center">
   Wei Zhou<sup>1,2</sup>, Xiongwei Zhu<sup>1</sup>, Lingdong Kong<sup>2</sup>, Bo Chen<sup>1</sup>, Lei Zhang<sup>3</sup>, Yongyuan Liang<sup>4</sup>, Xiaoxia Hou<sup>1</sup>, Tian Ye<sup>5</sup>,<br>
@@ -51,7 +51,7 @@
 
 </div>
 
-🔥 DiffusionOPSD turns image-level reward guidance into explicit targets for clean-output predictions at sampled queries. In v2, we keep that principle and make the training recipe more efficient: **one reward-ascent step for target construction, broader prompt coverage, and rollouts that stop at the query.** The controlled experiment preserves held-out performance while reducing training GPU time by approximately **30.5%**. A separate measurement of one complete update with the old and new recipes reduces update time by **39.7%**.
+🔥 DiffusionOPSD converts image-level reward guidance into explicit self-teachers for clean-output predictions at sampled on-policy queries. Our accelerated single-branch variant **DiffusionOPSD\*** (v2) keeps that principle while making training leaner: **one reward-ascent step for self-teacher synthesis ($M_{\mathrm{tgt}}=1$), broader prompt coverage ($K=1$), and query-prefix rollouts that stop at $\sigma_q$.** In controlled experiments, this preserves held-out CLIPScore within **0.4%** while reducing training GPU time by **30.5%**. A separate measurement of one complete update with the old and new recipes reduces update time by **39.7%**.
 
 <div align="center">
 
@@ -63,83 +63,84 @@
 
 ## 📌 Abstract
 
-Diffusion reward optimization observes an image-level score only after a multi-step denoising trajectory, leaving a supervision gap at intermediate predictions. **DiffusionOPSD** closes this gap with an on-policy self-distillation loop. A frozen behavior policy collects low-noise query states and clean-output anchors; differentiable reward gradients construct bounded positive and negative targets around each anchor; the trainable policy then fits these detached targets under a finite update budget. An EMA refreshes the behavior policy before the next round of trajectories and targets.
+Reinforcement learning aligns diffusion and flow models with human preferences and task objectives, yet endpoint rewards do not specify how an intermediate denoising prediction should change. **DiffusionOPSD** closes this gap with an on-policy self-distillation framework that converts image-level reward guidance into explicit self-teachers for clean-output predictions at sampled on-policy queries. At each outer iteration, a frozen exponential moving average (EMA) self-teacher rolls out trajectories to supply low-noise query states and clean-output anchors; normalized local reward gradients then synthesize bounded positive and negative self-teachers around each anchor. The student policy distills these detached self-teachers under a finite update budget before an online EMA update refreshes the self-teacher, admitting an exact single-branch variant **DiffusionOPSD\***.
 
-This separation makes **target construction** and **finite realization** independently observable. Across SD3.5-M and Z-Image-Turbo, DiffusionOPSD achieves the best final held-out score in **19 of 20** reward-matched settings and reduces training GPU-hours relative to DiffusionNFT by **40%** and **63%**, respectively.
+Separating self-teacher synthesis from student backpropagation removes the decoder and reward model from student backward passes and makes **synthesis gain** and **realized gain** separately measurable. Across SD3.5-M and step-distilled Z-Image-Turbo, DiffusionOPSD and DiffusionOPSD\* achieve the best held-out score across all **20** target-reward settings, winning **19 of 20** individually with gains up to **44.0%** over the strongest baseline and up to **2.57×** the base-anchored gain of ReFL. Joint multi-reward training transfers zero-shot with up to **90%** blinded human win rates, while DiffusionOPSD and DiffusionOPSD\* use up to **63%** and **74%** fewer GPU-hours per 100 updates than DiffusionNFT and reach baseline terminal quality up to **13.1×** faster.
 
 ---
 
 ## 🌟 Highlights
 
-- **On-policy query collection.** Supervision is built on states visited by the current behavior policy rather than offline or forward-noised substitutes.
-- **Explicit reward-guided targets.** Normalized reward ascent and descent construct bounded positive and negative clean-output targets.
-- **Detached finite fitting.** Reward/decoder graphs are discarded before policy fitting, separating target quality from model realization.
-- **Continually refreshed supervision.** An EMA behavior policy regenerates trajectories, anchors, and targets after each outer update.
-- **Two distinct backbones.** The release supports SD3.5-M at 512² and the native few-step Z-Image-Turbo regime at 1024².
-- **Single- and mixed-reward training.** Public presets cover all seven open-weight evaluators and arbitrary positive weighted sums; the paper example uses PickScore/26 + CLIPScore + HPSv2.1.
+- **On-policy EMA self-teacher queries.** Supervision is anchored on low-noise states visited by a frozen EMA self-teacher rather than offline or forward-noised substitutes.
+- **Bounded self-teacher synthesis.** Normalized local reward ascent and descent synthesize positive and negative clean-output self-teachers inside a controlled relative radius ($\|y_\pm - y_0\|_2 \le \rho \|y_0\|_2$).
+- **Detached student distillation & exact single-branch variant.** Stop-gradient removes the decoder and reward model from student backward passes, keeps synthesis and realized gains separately measurable, and yields the exact single-branch variant **DiffusionOPSD\*** when $M_{\mathrm{tgt}}=1$.
+- **Continually refreshed supervision.** An online EMA update refreshes the self-teacher after each outer iteration, preventing late-stage reward regression across single- and multi-reward runs.
+- **Two distinct backbones.** The release supports SD3.5-M at 512² and the native step-distilled Z-Image-Turbo regime at 1024² without access to its original distillation teacher.
+- **Single- and mixed-reward generalization.** Public presets cover all seven open-weight evaluators and arbitrary positive weighted sums; the paper's joint PickScore/26 + CLIPScore + HPSv2.1 student transfers zero-shot to unseen evaluators, compositional GenEval (+117.9%), and blinded human preference (up to 90% win rate).
 
-<img src="assets/training_curves.png" width="92%" alt="Training and held-out quality curves">
+<img src="assets/training_curves.png" width="100%" alt="Paradigm comparison, compute efficiency, and benchmark ranking across 20 settings">
 
 ---
 
 ## 🧠 Method
 
-At query $s=(c,z_q,\sigma_q)$, the frozen behavior policy defines a clean-output anchor
+At on-policy query $s=(\mathbf{c},z_q,\sigma_q)$, the frozen EMA self-teacher defines a stationary clean-output anchor
 
 $$
-y_0 = z_q - \sigma_q v_{\mathrm{old}}(z_q,c,\sigma_q).
+y_0 = z_q - \sigma_q v_{\mathrm{old}}(s).
 $$
 
-DiffusionOPSD applies normalized reward-gradient steps inside a relative trust region,
+DiffusionOPSD applies $M_{\mathrm{tgt}}$ stabilized normalized reward-gradient steps of size $h_{\mathrm{step}}=\rho\|y_0\|_2/M_{\mathrm{tgt}}$ inside the clean-output trust ball $\|y_\pm^{(m)}-y_0\|_2\le\rho\|y_0\|_2$,
 
 $$
-y_+ \leftarrow y_+ + h\frac{\nabla_y \widetilde R(y_+,c)}{\|\nabla_y \widetilde R(y_+,c)\|_2+\epsilon},
+y_+^{(m+1)} = y_+^{(m)} + h_{\mathrm{step}}\frac{\nabla_y \widetilde R(y_+^{(m)},\mathbf{c})}{\|\nabla_y \widetilde R(y_+^{(m)},\mathbf{c})\|_2+\epsilon_g},
 \qquad
-y_- \leftarrow y_- - h\frac{\nabla_y \widetilde R(y_-,c)}{\|\nabla_y \widetilde R(y_-,c)\|_2+\epsilon},
+y_-^{(m+1)} = y_-^{(m)} - h_{\mathrm{step}}\frac{\nabla_y \widetilde R(y_-^{(m)},\mathbf{c})}{\|\nabla_y \widetilde R(y_-^{(m)},\mathbf{c})\|_2+\epsilon_g},
 $$
 
-then fits the detached targets through positive and negative branches:
+applies stop-gradient to form detached self-teachers $\bar y_+=\operatorname{sg}(y_+^{(M_{\mathrm{tgt}})})$ and $\bar y_-=\operatorname{sg}(y_-^{(M_{\mathrm{tgt}})})$, and distills them through positive and negative student branches $y_\theta^+=\beta y_\theta+(1-\beta)y_0$ and $y_\theta^-=(1+\beta)y_0-\beta y_\theta$:
 
 $$
 \mathcal L_{\mathrm{OPSD}}
-= \omega\frac{\|y_\theta^+-\bar y_+\|_2^2}{\gamma_+}
-+ (1-\omega)\frac{\|y_\theta^- -\bar y_-\|_2^2}{\gamma_-}.
+= \omega\frac{\operatorname{mean}[(y_\theta^+-\bar y_+)^2]}{\gamma_+}
++ (1-\omega)\frac{\operatorname{mean}[(y_\theta^- -\bar y_-)^2]}{\gamma_-}.
 $$
 
-The implementation uses detached mean-absolute residual normalizers, elementwise-mean squared residuals, and optimizes $c_{\mathrm{adv}}\mathcal L_{\mathrm{OPSD}}$ with $c_{\mathrm{adv}}=5$.
+When $M_{\mathrm{tgt}}=1$, positive and negative displacements become exact opposites ($d_+=-d_-=d$) and $\omega$ cancels, simplifying the objective to the exact single-branch loss $\mathcal L_{\mathrm{OPSD}^\ast}=\operatorname{mean}[(\beta(y_\theta-y_0)-d)^2]/\gamma$. Pairing this exact reduction with $K=1$ trajectory per prompt and query-prefix truncation at $\sigma_q$ defines **DiffusionOPSD\***. The implementation uses detached mean-absolute residual normalizers $\gamma_\pm=\max\{\operatorname{sg}(\operatorname{mean}|y_\theta^\pm-\bar y_\pm|),\epsilon_\gamma\}$ and optimizes $c_{\mathrm{adv}}\mathcal L_{\mathrm{OPSD}}$ with $c_{\mathrm{adv}}=5$.
 
 <p align="center">
-  <a href="https://diffusionopsd.github.io/"><img src="assets/method_overview.gif" width="100%" alt="Animated DiffusionOPSD method overview"></a>
+  <a href="https://diffusionopsd.github.io/"><img src="assets/method_overview.gif" width="100%" alt="Animated DiffusionOPSD framework overview"></a>
 </p>
 
 Minimal pseudocode:
 
 ```python
-trajectory = rollout(behavior_policy, prompt)
+trajectory = rollout(self_teacher, prompt)
 query = select_low_noise_state(trajectory)
-anchor = behavior_policy.clean_output(query).detach()
+anchor = self_teacher.clean_output(query).detach()
 weight = group_normalized_endpoint_weight(trajectory.reward)
 
-positive = bounded_reward_ascent(anchor, reward).detach()
-negative = bounded_reward_descent(anchor, reward).detach()
+pos_teacher = bounded_reward_ascent(anchor, reward).detach()
+neg_teacher = bounded_reward_descent(anchor, reward).detach()
 
-prediction = trainable_policy.clean_output(query.detach())
-loss = detached_target_loss(prediction, anchor, positive, negative, weight)
+prediction = student_policy.clean_output(query.detach())
+loss = detached_distillation_loss(prediction, anchor, pos_teacher, neg_teacher, weight)
 loss.backward()
 optimizer.step()
-update_behavior_policy_ema()
+update_self_teacher_ema()
 ```
 
 ---
 
 ## 📊 Main Results
 
-Reward-specific checkpoints are evaluated on their matched held-out objective. Higher is better.
+Dedicated 100-update specialists are evaluated on their matched held-out DrawBench objective across ten evaluators. Higher is better; **bold** and <u>underline</u> mark the best and second-best results per column.
 
 ### SD3.5-M
 
 | Method | Pick | CLIP | HPSv2.1 | Aes | ImgR | HPSv3 | DeQA | AltCLIP | Point | Pair |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FlowGRPO | 21.65 | 0.263 | 0.248 | 5.26 | 0.42 | −0.82 | 3.79 | 0.342 | 0.095 | 0.198 |
 | ReFL | <u>23.92</u> | 0.308 | <u>0.358</u> | **12.09** | 1.28 | 6.18 | <u>4.85</u> | 0.408 | 0.193 | 0.290 |
 | DiffusionNFT | 23.43 | 0.298 | 0.336 | 9.11 | 1.46 | 13.51 | 4.76 | 0.412 | 0.199 | 0.323 |
 | **DiffusionOPSD** | **24.94** | **0.340** | **0.390** | <u>12.08</u> | **1.76** | **15.14** | **4.94** | <u>0.450</u> | <u>0.214</u> | **0.465** |
@@ -157,38 +158,56 @@ Reward-specific checkpoints are evaluated on their matched held-out objective. H
 
 ### Training efficiency
 
-Eight-GPU profiles; initialization, calibration, and evaluation are excluded.
+Matched-budget online training profiles (SD3.5-M CLIPScore at 512² and Z-Image-Turbo HPSv2.1 at 1024²); one-time initialization and offline evaluation are excluded.
 
-| Backbone | Method | Seconds / update | Peak VRAM | GPU-h / 100 updates | Relative to NFT |
-|---|---|---:|---:|---:|---:|
-| SD3.5-M | DiffusionNFT | 212.4 | 47.8 GB | 47.2 | 1.00× |
-| SD3.5-M | **DiffusionOPSD** | **126.9** | 50.0 GB | **28.2** | **0.60×** |
-| Z-Image-Turbo | DiffusionNFT | 1826.2 | 49.9 GB | 405.8 | 1.00× |
-| Z-Image-Turbo | **DiffusionOPSD** | **674.0** | 61.5 GB | **149.8** | **0.37×** |
+| Backbone | Method | Time (s/step) | Diff. bwd | Images / s | GPU-h / 100 | Relative to NFT | Final score |
+|---|---|---:|---:|---:|---:|---:|---:|
+| SD3.5-M | DiffusionNFT | 212.4 ± 0.4 | 144 | 5.42 | 47.2 | 1.00× | 0.298 |
+| SD3.5-M | ReFL | 214.8 | 144 | 5.36 | 47.7 | 1.01× | 0.308 |
+| SD3.5-M | FlowGRPO | 191.1 | 160 | 6.03 | 42.5 | 0.90× | 0.263 |
+| SD3.5-M | **DiffusionOPSD** | 126.9 ± 0.2 | **16** | 9.08 | 28.2 | 0.60× | **0.340** |
+| SD3.5-M | **DiffusionOPSD\*** | **80.4 ± 0.2** | 24 | **14.33** | **17.9** | **0.38×** | 0.327 |
+| Z-Image-Turbo | DiffusionNFT | 1826.2 ± 0.7 | 96 | 0.32 | 405.8 | 1.00× | 0.277 |
+| Z-Image-Turbo | ReFL | **459.5** | 72 | **1.25** | **102.1** | 0.25× | 0.380 |
+| Z-Image-Turbo | FlowGRPO | 1475.2 ± 2.1 | 108 | 0.39 | 327.8 | 0.81× | 0.305 |
+| Z-Image-Turbo | **DiffusionOPSD** | 674.0 ± 0.6 | 12 | 0.85 | 149.8 | 0.37× | **0.390** |
+| Z-Image-Turbo | **DiffusionOPSD\*** | 480.2 ± 1.0 | **8** | 1.20 | 106.7 | **0.26×** | 0.386 |
 
 <p align="center">
-  <img src="assets/robustness.png" width="100%" alt="Shared-reference gain, terminal stability, and multi-reward composite">
+  <img src="assets/robustness.png" width="100%" alt="Normalized training dynamics, terminal retention, and multi-reward composite">
 </p>
 
 <table>
   <tr>
-    <td width="50%" valign="top"><img src="assets/native_training_rewards.png" width="100%" alt="Native training rewards across two backbones"></td>
-    <td width="50%" valign="top"><img src="assets/heldout_quality_compute.png" width="100%" alt="Held-out quality versus cumulative GPU-hours"></td>
+    <td width="50%" valign="top"><img src="assets/native_training_rewards.png" width="100%" alt="Native training reward progression across two backbones"></td>
+    <td width="50%" valign="top"><img src="assets/heldout_quality_compute.png" width="100%" alt="Held-out alignment quality versus cumulative GPU-hours"></td>
   </tr>
   <tr>
-    <td align="center"><b>Native training rewards across ten objectives and two backbones.</b></td>
-    <td align="center"><b>Held-out quality versus cumulative GPU-hours.</b></td>
+    <td align="center"><b>Native training reward progression across ten objectives and two backbones.</b></td>
+    <td align="center"><b>Held-out alignment quality versus cumulative training compute.</b></td>
   </tr>
 </table>
 
 ---
 
-## 🔬 Ablation Studies
+## 🔬 Mechanism Analysis & Ablation Studies
 
-The paper isolates target direction, implementation sensitivity, and train/evaluation CFG dependence. Reward-gradient targets outperform random, no-op, and rollout-residual controls, while the canonical settings remain stable across the tested implementation variants.
+Separating self-teacher synthesis from student distillation enables controlled audits across multi-reward transfer, mechanism attribution, efficiency, hyperparameter stability, and human preference:
+
+- **Multi-reward & step-distilled generalization.** Joint training retains up to **112.9%** of specialist gains, boosts unguided GenEval accuracy by **117.9%**, and achieves **+97%** mean normalized gain on Z-Image-Turbo across all ten objectives. Two-sided on-policy self-teachers outperform forward-noised (+3.9%), positive-only (+6.6%), and residual controls.
+- **Mechanism attribution & rollout concordance.** Across four matched-budget stages, gradient normalization, stationary EMA anchoring, and adaptive residual scaling outperform coupled ReFL by up to **36.5%** (**22.5 SE**) while cutting gradient dispersion (CV) by up to **50.5%** and peak policy VRAM by **15.4%**. All synthesized and realized shifts stay within $\rho=0.10$, with **93.9%** positive full-trajectory rollout gains and **51.7%** lower off-query drift than DiffusionNFT.
+- **Robustness, CFG-free training & blinded human preference.** Held-out CLIPScore stays within one standard error across broad interior ranges of $\sigma_q$, $\rho$, and $\beta$, CFG-free training avoids the up to **15.7%** unguided degradation of guided training, and blinded human evaluators prefer DiffusionOPSD across all baselines (up to **90%** win rate over DiffusionNFT; **78%** prompt fidelity, **77%** quality, **81%** realism vs. DRaFT/ReFL).
 
 <p align="center">
-  <img src="assets/ablation_controls.png" width="100%" alt="DiffusionOPSD target, implementation, and CFG ablations">
+  <img src="assets/multireward_ablations.png" width="100%" alt="Multi-reward alignment, step-distilled adaptation, GenEval, and self-teacher ablations">
+</p>
+
+<p align="center">
+  <img src="assets/ablation_efficiency.png" width="100%" alt="Self-teacher efficiency, four-stage mechanism attribution, shift bounds, and suffix-rollout concordance">
+</p>
+
+<p align="center">
+  <img src="assets/ablation_controls.png" width="100%" alt="Hyperparameter sensitivity, CFG-free controls, blinded human preference, and DrawBench categories">
 </p>
 
 ---
@@ -340,18 +359,22 @@ Paper-matched baseline presets:
 | Method | Backbone | Preset | Public rewards | Budget |
 |---|---|---|---|---|
 | DiffusionNFT | SD3.5-M | `config/nft.py:sd3_<reward>` | all seven | 100 optimizer updates |
-| FlowGRPO | SD3.5-M | `config/flowgrpo.py:sd35_clipscore` | CLIPScore control used for dynamics/efficiency analysis | 50 rollout rounds = 100 optimizer updates |
+| FlowGRPO | SD3.5-M | `config/flowgrpo.py:sd35_<reward>` | all seven (`train.beta=0.04` official KL default) | 50 rollout rounds = 100 optimizer updates |
 | DiffusionNFT | Z-Image-Turbo | `config/zimage.py:zimg_nft_<reward>` | all seven | 100 optimizer updates |
-| FlowGRPO | Z-Image-Turbo | `config/zimage.py:zimg_flowgrpo_<reward>` | all seven | 50 rollout rounds = 100 optimizer updates |
-| ReFL | both | `config/refl.py:<backbone>_<reward>` | all seven | 100 optimizer updates |
+| FlowGRPO | Z-Image-Turbo | `config/zimage.py:zimg_flowgrpo_<reward>` | all seven (`train.beta=0.04` official KL default) | 50 rollout rounds = 100 optimizer updates |
+| ReFL | both | `config/refl.py:<backbone>_<reward>` | all seven (`sd35` also supports `open3`) | 100 optimizer updates (300 for `open3`) |
+| DRaFT-1 | SD3.5-M | `config/draft.py:sd35_<open3\|mixed\|reward>` | Open3, custom `MIXED_REWARDS`, or any single reward | 300 optimizer updates (100 single-reward) |
 
 ### Short end-to-end check
 
-This is a real model/reward/gradient run and downloads the selected weights on first use. `SMOKE_TEST=1` keeps the paper's trajectories-per-prompt grouping but uses one group-complete rollout batch instead of the full 48-group update; FlowGRPO uses two batches to exercise both PPO optimizer windows.
+This is a real model/reward/gradient run and downloads the selected weights on first use. For DiffusionOPSD, `SMOKE_TEST=1` exercises one rollout batch and one optimizer update on the default `DiffusionOPSD*` (`v2=true`) single-branch prefix-rollout path; append `--config.opsd.v2=false` to smoke-test canonical `DiffusionOPSD`. For baselines, DiffusionNFT and DRaFT-1 run one update, while FlowGRPO uses two batches to exercise both PPO optimizer windows.
 
 ```bash
 SMOKE_TEST=1 NPROC=8 UPDATES=1 bash scripts/train_public.sh sd35 hpsv2
 SMOKE_TEST=1 NPROC=8 UPDATES=1 bash scripts/train_public.sh zimage hpsv2
+
+# Canonical DiffusionOPSD (dual-branch Eq. 11, K=24/12, M_tgt=2) smoke check:
+SMOKE_TEST=1 NPROC=8 UPDATES=1 bash scripts/train_public.sh sd35 hpsv2 --config.opsd.v2=false
 
 # Heavy reward path: NPROC=7 is selected automatically for Z-Image.
 SMOKE_TEST=1 UPDATES=1 bash scripts/train_public.sh zimage hpsv3
@@ -361,6 +384,7 @@ SMOKE_TEST=1 UPDATES=1 bash scripts/train_public.sh zimage deqa
 SMOKE_TEST=1 UPDATES=1 bash scripts/train_baseline.sh nft zimage hpsv2
 SMOKE_TEST=1 UPDATES=2 bash scripts/train_baseline.sh flowgrpo sd35 clipscore
 SMOKE_TEST=1 UPDATES=2 bash scripts/train_baseline.sh flowgrpo zimage hpsv2
+SMOKE_TEST=1 UPDATES=1 bash scripts/train_draft.sh open3
 ```
 
 Before loading a diffusion backbone, verify each evaluator's exact target-construction path with one image:
@@ -372,21 +396,31 @@ python scripts/smoke_reward_gradient.py --reward hpsv2
 
 ### Full reward-specific training
 
-The training scripts enable the accelerated DiffusionOPSD v2 recipe by default.
+The training scripts enable **`DiffusionOPSD*`** (`opsd.v2=true`: K=1 neutral weighting, prefix rollout truncated at `σ*`, `M_tgt=1`, and the exact single-branch Eq. (14) objective) by default. Pass `--config.opsd.v2=false` to run canonical **`DiffusionOPSD`** (`K=24/12`, `M_tgt=2`, full rollout, dual-branch Eq. (11)):
 
 ```bash
+# Default: DiffusionOPSD* (v2=true)
 NPROC=8 UPDATES=100 OUTPUT_DIR=outputs/sd35_hpsv2 \
   bash scripts/train_public.sh sd35 hpsv2
 
 NPROC=8 UPDATES=100 OUTPUT_DIR=outputs/zimage_hpsv2 \
   bash scripts/train_public.sh zimage hpsv2
+
+# Canonical DiffusionOPSD (v2=false)
+NPROC=8 UPDATES=100 OUTPUT_DIR=outputs/sd35_hpsv2_canonical \
+  bash scripts/train_public.sh sd35 hpsv2 --config.opsd.v2=false
 ```
 
 ### Baseline training
 
 ```bash
-# The matched SD3.5-M FlowGRPO CLIPScore control.
-NPROC=8 UPDATES=100 bash scripts/train_baseline.sh flowgrpo sd35 clipscore
+# Reward-specific SD3.5-M DiffusionNFT and FlowGRPO runs (all seven public rewards).
+# FlowGRPO defaults to the upstream KL weight (--config.train.beta=0.04); pass
+# --config.train.beta=0.0 for the KL-free PPO ablation.
+for reward in hpsv2 clipscore pickscore aesthetic imagereward hpsv3 deqa; do
+  UPDATES=100 bash scripts/train_baseline.sh nft sd35 "$reward"
+  UPDATES=100 bash scripts/train_baseline.sh flowgrpo sd35 "$reward"
+done
 
 # Reward-specific Z-Image DiffusionNFT and FlowGRPO runs.
 for reward in hpsv2 clipscore pickscore aesthetic imagereward hpsv3 deqa; do
@@ -442,18 +476,24 @@ The default is already the paper split: a pinned text-only Hugging Face dataset 
 
 ## 🤗 Released Checkpoints
 
-Three LoRA checkpoints are available from [`WeiChow/DiffusionOPSD`](https://huggingface.co/WeiChow/DiffusionOPSD):
+Released rank-32 LoRA checkpoints are hosted at [`WeiChow/DiffusionOPSD`](https://huggingface.co/WeiChow/DiffusionOPSD):
 
-| Checkpoint | Backbone | Training reward |
+- **DiffusionOPSD\* (v2, `new.zip`)**: eight `checkpoint-100` EMA adapters covering **SD3.5-M** and **Z-Image-Turbo** × **HPSv3, HPSv2.1, CLIPScore, and PickScore** (`opsd_v2_2x4_20261012/{sd35-m,z-image-turbo}-{hpsv3,hpsv2,clipscore,pickscore}`).
+- **Canonical DiffusionOPSD (top-level folders)**: nine adapters across both backbones:
+
+| Checkpoint | Backbone | Training objective |
 |---|---|---|
-| `sd35-m-hpsv3` | SD3.5-M | HPSv3 |
-| `z-image-turbo-hpsv3` | Z-Image-Turbo | HPSv3 |
-| `z-image-turbo-pointwise` | Z-Image-Turbo | DiffusionOPSD checkpoint |
+| `sd35-m-hpsv2`, `sd35-m-pickscore`, `sd35-m-clipscore`, `sd35-m-hpsv3` | SD3.5-M | HPSv2.1, PickScore, CLIPScore, HPSv3 |
+| `z-image-turbo-hpsv2`, `z-image-turbo-pickscore`, `z-image-turbo-clipscore`, `z-image-turbo-hpsv3` | Z-Image-Turbo | HPSv2.1, PickScore, CLIPScore, HPSv3 |
+| `z-image-turbo-pointwise` | Z-Image-Turbo | Pointwise reward |
 
-Download them into the relative path used below:
+Download the repository (or only `new.zip` for DiffusionOPSD\*) into the relative path used below:
 
 ```bash
 hf download WeiChow/DiffusionOPSD --local-dir checkpoints/diffusionopsd
+
+# Optional: extract the DiffusionOPSD* (v2) adapters
+unzip checkpoints/diffusionopsd/new.zip -d checkpoints/diffusionopsd-star
 ```
 
 Generate the complete paper held-out set and run the matched HPSv3 benchmark for SD3.5-M. The generation batch size is part of the fixed seed schedule, so keep it at `16` when reproducing the reported protocol:
@@ -533,7 +573,31 @@ python scripts/cross_eval.py \
   --out outputs/sd35_hpsv2/drawbench.json
 ```
 
-Use `scripts/native_eval.py` for native Z-Image generation and `scripts/eval_diversity.py` for matched-prompt reward/diversity analysis.
+Use `scripts/native_eval.py` for native Z-Image generation and evaluation.
+
+#### GenEval offline evaluation
+
+GenEval uses MMDetection 2.x (Mask2Former + OpenCLIP), so image generation and verification run in separate environments using the bundled 2,212-prompt manifest (`data/geneval/test_metadata.jsonl`, 553 unique prompts × 4 seeds):
+
+```bash
+# 1. Generate images in the main environment (--rewards none skips online scorers):
+python scripts/cross_eval.py \
+  --ckpt outputs/sd35_open3/checkpoints/checkpoint-300/lora \
+  --config sd35_open3 --config_file config/public.py \
+  --prompts data/geneval/test_metadata.jsonl \
+  --prompt_set_name geneval --protocol_name geneval_flow40 \
+  --num_steps 40 --guidance_scale 1.0 --rewards none \
+  --images_dir outputs/sd35_open3/geneval_images \
+  --out outputs/sd35_open3/geneval_images/gen.json
+
+# 2. Score offline in an isolated MMDetection 2.x environment (requires
+#    mask2former_swin-s-p4-w7-224_lsj_8x2_50e_coco_20220504_001756-743b7d99.pth
+#    under REWARD_CKPT_PATH):
+REWARD_CKPT_PATH=/path/to/reward_ckpts \
+  python scripts/score_geneval_offline.py outputs/sd35_open3/geneval_images
+```
+
+`score_geneval_offline.py` writes `geneval_score.json` containing per-subtask accuracies (`per_task`, `per_task_strict`), the official 6-subtask unweighted macro-average (`geneval_overall`, `geneval_overall_strict`), and the sample-level micro-average (`geneval_overall_micro`, `geneval_overall_strict_micro`).
 
 ---
 
@@ -549,10 +613,10 @@ Canonical DiffusionOPSD defaults live in `config/opsd_defaults.py`:
 | Setting | SD3.5-M | Z-Image-Turbo |
 |---|---:|---:|
 | query noise `σ*` | 0.278 | 0.273 |
-| target radius `ρ` | 0.10 | 0.10 |
-| target steps | 2 | 2 |
+| self-teacher radius `ρ` | 0.10 | 0.10 |
+| self-teacher steps `M_tgt` | 2 (1 for OPSD\*) | 2 (1 for OPSD\*) |
 | branch coefficient `β` | 1.0 (0.1 for Open3) | 1.0 |
-| positive / negative targets | both | both |
+| positive / negative self-teachers | both (single-branch for OPSD\*) | both (single-branch for OPSD\*) |
 | certification | off | off |
 | policy-reference MSE | off | off |
 
@@ -566,31 +630,39 @@ Canonical DiffusionOPSD defaults live in `config/opsd_defaults.py`:
 ├── config/
 │   ├── public.py            # public runnable presets
 │   ├── mixed.py             # arbitrary weighted mixed-reward presets
-│   ├── flowgrpo.py          # matched SD3.5-M FlowGRPO control
-│   ├── refl.py              # public ReFL presets
-│   ├── opsd_defaults.py     # canonical method defaults
+│   ├── flowgrpo.py          # SD3.5-M FlowGRPO presets (all seven public rewards)
+│   ├── refl.py              # public ReFL presets (single-reward + SD3.5-M Open3)
+│   ├── draft.py             # DRaFT-1 presets (Open3, mixed, single-reward)
+│   ├── opsd_defaults.py     # canonical method defaults + paper-to-code mapping
 │   ├── nft.py               # SD3.5 base configuration
 │   └── zimage.py            # Z-Image base configuration
 ├── data/
 │   ├── pickapic_recipe.json # exact paper-split reconstruction recipe
-│   └── drawbench/           # fixed 1,000-prompt held-out manifest
+│   ├── drawbench/           # fixed 1,000-prompt held-out manifest
+│   └── geneval/             # 2,212-entry GenEval test metadata (553 prompts x 4)
 ├── src/
+│   ├── assets/              # COCO object names for GenEval
 │   ├── diffusers_patch/     # samplers, log-prob utilities, Z-Image rollout
+│   ├── gen_eval.py          # Mask2Former + OpenCLIP GenEval verifier
+│   ├── opsd_v2.py           # DiffusionOPSD* (v2) budget & single-branch Eq. (14)
 │   ├── rewards.py           # reward registry
 │   ├── metrics.py           # shared WandB → metrics.jsonl instrumentation
 │   ├── experiment_io.py     # checkpoint/resume/provenance helpers
 │   └── *_scorer.py          # differentiable reward adapters
 ├── scripts/
-│   ├── train_public.sh      # public launcher
+│   ├── train_public.sh      # public DiffusionOPSD / DiffusionOPSD* launcher
 │   ├── train_mixed_reward.sh # mixed DiffusionOPSD / DiffusionNFT launcher
 │   ├── train_baseline.sh    # DiffusionNFT / FlowGRPO launcher
-│   ├── train_refl.sh        # public ReFL launcher
+│   ├── train_refl.sh        # public ReFL launcher (incl. SD3.5-M Open3)
+│   ├── train_draft.sh       # DRaFT-1 launcher (Open3, mixed, single-reward)
 │   ├── prepare_pickapic_prompts.py
 │   ├── download_reward_weights.sh
 │   ├── train_opsd_ri_sd3.py
 │   ├── train_opsd_zimage.py
+│   ├── train_draft_sd35m.py
 │   ├── cross_eval.py
-│   └── native_eval.py
+│   ├── native_eval.py
+│   └── score_geneval_offline.py
 ├── opd/                     # DanceOPD, DiffusionOPD, FlowOPD
 ├── LICENSE
 └── pyproject.toml
@@ -598,12 +670,17 @@ Canonical DiffusionOPSD defaults live in `config/opsd_defaults.py`:
 
 ## 🧪 Baselines
 
-The launcher above covers DiffusionNFT and FlowGRPO. ReFL and the teacher-distillation baselines use their dedicated launchers:
+The launcher above covers DiffusionNFT and FlowGRPO. ReFL, DRaFT-1, and the teacher-distillation baselines use their dedicated launchers:
 
 ```bash
 # ReFL: 48 prompt groups × K trajectories/update (K=24 SD3.5, K=12 Z-Image).
 bash scripts/train_refl.sh sd35 hpsv2
+bash scripts/train_refl.sh sd35 open3      # 300-update multi-reward Open3 baseline
 bash scripts/train_refl.sh zimage hpsv2
+
+# DRaFT-1 (Clark et al., ICLR 2024): truncated backprop through final step + VAE + reward.
+bash scripts/train_draft.sh open3          # 300-update Open3 baseline (default)
+MIXED_REWARDS='clipscore=1,hpsv2=0.5' bash scripts/train_draft.sh mixed
 
 # OPD: train the three 100-update specialists, then run a short full-flow pilot.
 for reward in pickscore clipscore hpsv2; do
@@ -620,10 +697,11 @@ See [`opd/README.md`](opd/README.md) for DanceOPD, DiffusionOPD, and FlowOPD. Th
 ## 📝 Citation
 
 ```bibtex
-@article{zhou2026diffusionopsd,
-  title   = {On-Policy Self-Distillation in Diffusion Models},
-  author  = {Zhou, Wei and Zhu, Xiongwei and Kong, Lingdong and Chen, Bo and Zhang, Lei and Liang, Yongyuan and Hou, Xiaoxia and Tian, Ye and Sun, Xian and Wang, Yingshuo and Li, Linfeng and Wu, Shengqiong and Qu, Leigang and Li, Feng and Liu, Wei and McAuley, Julian and Chua, Tat-Seng},
-  year    = {2026}
+@article{zhou2026policy,
+  title={On-Policy Self-Distillation in Diffusion Models},
+  author={Zhou, Wei and Zhu, Xiongwei and Kong, Lingdong and Chen, Bo and Zhang, Lei and Liang, Yongyuan and Hou, Xiaoxia and Tian, Ye and Sun, Xian and Wang, Yingshuo and others},
+  journal={arXiv preprint arXiv:2608.24646},
+  year={2026}
 }
 ```
 
@@ -631,8 +709,8 @@ See [`opd/README.md`](opd/README.md) for DanceOPD, DiffusionOPD, and FlowOPD. Th
 
 ## 🙏 Acknowledgements
 
-This release builds on Hugging Face [Diffusers](https://github.com/huggingface/diffusers) and [PEFT](https://github.com/huggingface/peft), [Flow-GRPO](https://github.com/yifan123/flow_grpo), [DiffusionNFT](https://github.com/NVlabs/DiffusionNFT), [ReFL/ImageReward](https://github.com/zai-org/ImageReward), and [DanceOPD](https://github.com/worldbench/DanceOPD). We thank the maintainers of the base models, public reward models, and evaluation suites used in this project.
+This release builds on Hugging Face [Diffusers](https://github.com/huggingface/diffusers) and [PEFT](https://github.com/huggingface/peft), [Flow-GRPO](https://github.com/yifan123/flow_grpo), [DiffusionNFT](https://github.com/NVlabs/DiffusionNFT), [ReFL/ImageReward](https://github.com/zai-org/ImageReward), [DRaFT](https://github.com/google-research/draft), [GenEval](https://github.com/djghosh13/geneval), and [DanceOPD](https://github.com/worldbench/DanceOPD). We thank the maintainers of the base models, public reward models, and evaluation suites used in this project.
 
 ## 📄 License
 
-Released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attribution and weight-license boundaries.
+Released under the [Apache License 2.0](LICENSE).

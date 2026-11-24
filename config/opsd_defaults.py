@@ -1,4 +1,24 @@
-"""Base hyperparameters with DiffusionOPSD v2 enabled by default."""
+"""Base hyperparameters with DiffusionOPSD* (v2) enabled by default.
+
+Paper-to-code symbol mapping (kept backward-compatible with existing CLI flags):
+  - ``opsd.v2=True``        -> DiffusionOPSD* (Section 3.3, Eq. 14): K=1 neutral
+                               endpoint weight (w=0.5), query-prefix rollout stopped
+                               at sigma*, M_tgt=1 single-step target, exact
+                               single-branch target-fitting loss.
+  - ``opsd.v2=False``       -> Canonical DiffusionOPSD (Eq. 11): full K=24/12 rollout,
+                               within-group advantage weighting, M_tgt=2 dual targets.
+  - ``opsd.opa``            -> Enable on-policy reward-gradient target fitting (OPSD).
+  - ``opsd.opa_rho``        -> Trust-region radius rho (default 0.10).
+  - ``opsd.opa_n_ascent``   -> Reward-gradient ascent/descent steps M_tgt
+                               (1 under v2=True, 2 under v2=False).
+  - ``opsd.opa_eta``        -> Trust-region step-size multiplier eta (1.0).
+  - ``opsd.opa_query_sigma``-> Low-noise query level sigma* (0.278 SD3.5-M / 0.273 Z-Image).
+  - ``opsd.opa_dual_neg``   -> Dual branch (1, default) vs. positive-only (0) ablation.
+  - ``opsd.opa_dir_mode``   -> Target direction: ``grad`` (method) | ``rand`` | ``residual`` | ``noop``.
+  - ``opsd.opa_state_mode`` -> Query state provenance: ``rollout`` (on-policy) | ``forward``.
+  - ``opsd.opa_target_mode``-> Target replacement: ``replace`` (method) | ``aux``.
+  - ``old`` LoRA adapter    -> EMA self-teacher theta_old in the trainers.
+"""
 
 from __future__ import annotations
 

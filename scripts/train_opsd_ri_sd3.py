@@ -49,7 +49,12 @@ from diffusionopsd.experiment_io import (
 )
 from diffusionopsd.metrics import install_wandb_jsonl_tee
 from ml_collections import config_flags
-from diffusionopsd.opsd_v2 import apply_opsd_v2, validate_query_prefix
+from diffusionopsd.opsd_v2 import (
+    apply_opsd_v2,
+    is_single_branch_exact,
+    single_branch_opsd_loss,
+    validate_query_prefix,
+)
 from torch.cuda.amp import GradScaler, autocast as torch_autocast
 
 tqdm = partial(tqdm.tqdm, dynamic_ncols=True)
@@ -611,6 +616,7 @@ def main(_):
 
     apply_opsd_v2(config, backbone="sd3", policy_world_size=world_size)
     query_prefix = validate_query_prefix(config, backbone="sd3")
+    single_branch_exact = is_single_branch_exact(config, backbone="sd3")
 
     unique_id = datetime.datetime.now().strftime("%Y.%m.%d_%H.%M.%S")
     if not config.run_name:
@@ -933,7 +939,8 @@ def main(_):
                     f"lambda_aux={ri_lambda_aux} gate_mode={ri_gate_mode} gate_beta={ri_gate_beta}")
         logger.info(f"[ATC] atc_x0={int(ri_atc_x0)} rho_x0={ri_rho_x0} t_band=[{ri_t_lo},{ri_t_hi}]")
         logger.info(f"[OPA] opa={int(ri_opa)} reward={opa_kind} dir_mode={opa_dir_mode} cert={int(ri_opa_cert)} "
-                    f"dual_neg={int(ri_opa_dual_neg)} rho={opa_rho} margin={opa_margin} n_ascent={opa_n_ascent} "
+                    f"dual_neg={int(ri_opa_dual_neg)} single_branch={int(single_branch_exact)} "
+                    f"rho={opa_rho} margin={opa_margin} n_ascent={opa_n_ascent} "
                     f"eta={opa_eta} query_sigma={opa_query_sigma} mb={opa_mb} "
                     f"state_mode={opa_state_mode} target_mode={opa_target_mode} aux_lambda={opa_aux_lambda}")
 
@@ -1295,8 +1302,10 @@ def main(_):
             kq = max(kq, 1)                                                   # preserves certified-suffix indexing
             sig_q = sig_sched[kq]
             emb_all = collated_samples["prompt_embeds"]; pemb_all = collated_samples["pooled_prompt_embeds"]
-            opa_yp = latents_clean_local.clone(); opa_ym = latents_clean_local.clone()
-            opa_ap = torch.zeros(Bn, device=device); opa_am = torch.zeros(Bn, device=device)
+            opa_yp = latents_clean_local.clone()
+            opa_ym = None if single_branch_exact else latents_clean_local.clone()
+            opa_ap = torch.zeros(Bn, device=device)
+            opa_am = None if single_branch_exact else torch.zeros(Bn, device=device)
             opa_res = torch.zeros(Bn, device=device)
             # State-provenance ablation. Canonical OPSD queries the real on-policy
             # stored rollout query. opa_state_mode="forward" instead uses an OFFLINE forward-noised
@@ -1362,30 +1371,37 @@ def main(_):
                     profiling.reward_bwd_inc()  # §6: the shared y0 reward-gradient backward
                 y_plus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
                                       +1.0, opa_dir_mode, xi, first_grad=opa_g0)
-                y_minus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
-                                       -1.0, opa_dir_mode, xi, first_grad=opa_g0)
-                if ri_opa_cert:
-                    with torch.no_grad():
-                        ep_plus = _dpm2_continue_from(zq, kq, y_plus, prev_x0, sig_sched, vold)
-                        ep_minus = _dpm2_continue_from(zq, kq, y_minus, prev_x0, sig_sched, vold)
-                        R_old = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, xi, prm)
-                        R_plus = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, ep_plus, prm)
-                        R_minus = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, ep_minus, prm)
-                    opa_ap[s:e] = (R_plus >= R_old + opa_margin).float()
-                    opa_am[s:e] = (R_minus <= R_old - opa_margin).float()
-                else:
-                    # Canonical no-cert path: skip suffix continuation/scoring and use the
-                    # bounded reward-gradient targets directly.
+                if single_branch_exact:
+                    # Exact single-branch Eq. (14): y_minus = 2*y0 - y_plus is symmetric under
+                    # M_tgt=1 + neutral K=1, so skip synthesizing/storing the negative target.
                     opa_ap[s:e] = 1.0
-                    opa_am[s:e] = 1.0
-                opa_yp[s:e] = y_plus.to(opa_yp.dtype); opa_ym[s:e] = y_minus.to(opa_ym.dtype)
+                    opa_yp[s:e] = y_plus.to(opa_yp.dtype)
+                else:
+                    y_minus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
+                                           -1.0, opa_dir_mode, xi, first_grad=opa_g0)
+                    if ri_opa_cert:
+                        with torch.no_grad():
+                            ep_plus = _dpm2_continue_from(zq, kq, y_plus, prev_x0, sig_sched, vold)
+                            ep_minus = _dpm2_continue_from(zq, kq, y_minus, prev_x0, sig_sched, vold)
+                            R_old = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, xi, prm)
+                            R_plus = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, ep_plus, prm)
+                            R_minus = _reward_of_latents_grad(pipeline, ri_scorer, opa_kind, ep_minus, prm)
+                        opa_ap[s:e] = (R_plus >= R_old + opa_margin).float()
+                        opa_am[s:e] = (R_minus <= R_old - opa_margin).float()
+                    else:
+                        # Canonical no-cert path: skip suffix continuation/scoring and use the
+                        # bounded reward-gradient targets directly.
+                        opa_ap[s:e] = 1.0
+                        opa_am[s:e] = 1.0
+                    opa_yp[s:e] = y_plus.to(opa_yp.dtype); opa_ym[s:e] = y_minus.to(opa_ym.dtype)
                 opa_res[s:e] = (y_plus - y0).flatten(1).norm(dim=1) / (y0.flatten(1).norm(dim=1) + 1e-8)
             transformer_ddp.module.set_adapter("default")
             collated_samples["opa_z_q"] = opa_state_src.contiguous()
             collated_samples["opa_y_plus"] = opa_yp
-            collated_samples["opa_y_minus"] = opa_ym
             collated_samples["opa_acc_plus"] = opa_ap
-            collated_samples["opa_acc_minus"] = opa_am
+            if not single_branch_exact:
+                collated_samples["opa_y_minus"] = opa_ym
+                collated_samples["opa_acc_minus"] = opa_am
             collated_samples["opa_sig_q"] = torch.full((Bn,), float(sig_q), device=device)
             collated_samples.pop("opa_rollout_z_q", None)
             collated_samples.pop("opa_rollout_z_prev", None)
@@ -1403,7 +1419,8 @@ def main(_):
                                "epoch": epoch}, step=global_step)
             if is_main_process(rank):
                 wandb.log({"opa_kq": kq, "opa_sigma_q": float(sig_q),
-                           "opa_acc_plus": float(opa_ap.mean()), "opa_acc_minus": float(opa_am.mean()),
+                           "opa_acc_plus": float(opa_ap.mean()),
+                           "opa_acc_minus": float(opa_ap.mean() if single_branch_exact else opa_am.mean()),
                            "opa_delta_res": float(opa_res.mean())}, step=global_step)
 
         if ri_refine_on:
@@ -1548,12 +1565,8 @@ def main(_):
                     # same forward state, and the only difference from the method is state provenance.
                     zq = train_sample_batch["opa_z_q"].float()
                     y_plus = train_sample_batch["opa_y_plus"].float()
-                    y_minus = train_sample_batch["opa_y_minus"].float()
                     acc_p = train_sample_batch["opa_acc_plus"].float()
-                    acc_m = train_sample_batch["opa_acc_minus"].float()
                     sig_q = float(train_sample_batch["opa_sig_q"][0].item())
-                    adv = train_sample_batch["advantages"]
-                    adv = (adv[:, 0] if adv.ndim > 1 else adv).float()
                     # §4.4 train-CFG: when g_train>1, embeds/pooled_embeds are already [uncond;cond] (2B)
                     # from the guidance block above -> double the query state, forward once, and combine
                     # v_u + g_train*(v_c - v_u) so old/current training velocities use the SAME guided
@@ -1577,45 +1590,55 @@ def main(_):
                                                     pooled_projections=pooled_embeds, return_dict=False)[0])
                     v_old_q = v_old_q.float()
                     v_pos = config.beta * v_theta_q.float() + (1 - config.beta) * v_old_q
-                    v_neg = (1.0 + config.beta) * v_old_q - config.beta * v_theta_q.float()
                     y_pos = zq - sig_q * v_pos
-                    y_neg = zq - sig_q * v_neg
-                    rd = tuple(range(1, y_pos.ndim))
-                    adv_clip = torch.clamp(adv, -config.train.adv_clip_max, config.train.adv_clip_max)
-                    r1 = torch.clamp((adv_clip / config.train.adv_clip_max) / 2.0 + 0.5, 0, 1)
-                    with torch.no_grad():
-                        wf_p = torch.abs(y_pos.double() - y_plus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                        wf_n = torch.abs(y_neg.double() - y_minus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                    accp = acc_p.view(-1, *([1] * (y_pos.ndim - 1)))
-                    accm = acc_m.view(-1, *([1] * (y_pos.ndim - 1)))
-                    pos_loss = (accp * (y_pos - y_plus) ** 2 / wf_p).mean(dim=rd)
-                    neg_loss = (accm * (y_neg - y_minus) ** 2 / wf_n).mean(dim=rd)
-                    if not ri_opa_dual_neg:
-                        neg_loss = neg_loss * 0.0   # ablation: positive-branch only
-                    if opa_target_mode == "aux":
-                        # Ablation (target replacement vs auxiliary): instead of REPLACING
-                        # the NFT endpoint with the refined target, keep the vanilla-NFT loss (predict the
-                        # UN-refined rollout endpoint x_i = latents_clean) and ADD the reward-gradient
-                        # displacement (pos_loss/neg_loss above, which pull toward the refined y±) as a
-                        # SEPARATE, scale-matched auxiliary term weighted by opa_aux_lambda. Tests whether
-                        # OPSD helps because it is a target replacement, or merely an aux reward regularizer.
-                        # Scale match: identical |·|-normalization (/wf, clip 1e-5) and *adv_clip_max as the
-                        # policy term, so opa_aux_lambda=1 makes the aux comparable to the main NFT loss.
-                        xi_tgt = train_sample_batch["latents_clean"].float()
+                    if single_branch_exact:
+                        # Exact single-branch DiffusionOPSD* loss (Eq. 14): neg_loss == pos_loss by symmetry.
+                        opa_policy, pos_loss = single_branch_opsd_loss(y_pos, y_plus, config.train.adv_clip_max)
+                        neg_loss = pos_loss
+                        acc_m = acc_p
+                    else:
+                        y_minus = train_sample_batch["opa_y_minus"].float()
+                        acc_m = train_sample_batch["opa_acc_minus"].float()
+                        adv = train_sample_batch["advantages"]
+                        adv = (adv[:, 0] if adv.ndim > 1 else adv).float()
+                        v_neg = (1.0 + config.beta) * v_old_q - config.beta * v_theta_q.float()
+                        y_neg = zq - sig_q * v_neg
+                        rd = tuple(range(1, y_pos.ndim))
+                        adv_clip = torch.clamp(adv, -config.train.adv_clip_max, config.train.adv_clip_max)
+                        r1 = torch.clamp((adv_clip / config.train.adv_clip_max) / 2.0 + 0.5, 0, 1)
                         with torch.no_grad():
-                            wf_p0 = torch.abs(y_pos.double() - xi_tgt.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                            wf_n0 = torch.abs(y_neg.double() - xi_tgt.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                        # Vanilla NFT loss toward the un-refined endpoint x_i: no accept-gating (there is
-                        # no ascended target here to certify), unlike the reward-target aux term below.
-                        pos_main = ((y_pos - xi_tgt) ** 2 / wf_p0).mean(dim=rd)
-                        neg_main = ((y_neg - xi_tgt) ** 2 / wf_n0).mean(dim=rd)
+                            wf_p = torch.abs(y_pos.double() - y_plus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                            wf_n = torch.abs(y_neg.double() - y_minus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                        accp = acc_p.view(-1, *([1] * (y_pos.ndim - 1)))
+                        accm = acc_m.view(-1, *([1] * (y_pos.ndim - 1)))
+                        pos_loss = (accp * (y_pos - y_plus) ** 2 / wf_p).mean(dim=rd)
+                        neg_loss = (accm * (y_neg - y_minus) ** 2 / wf_n).mean(dim=rd)
                         if not ri_opa_dual_neg:
-                            neg_main = neg_main * 0.0
-                        main_policy = (r1 * pos_main + (1.0 - r1) * neg_main).mean() * config.train.adv_clip_max
-                        aux_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
-                        opa_policy = main_policy + opa_aux_lambda * aux_policy
-                    else:  # "replace" (method default): the refined target IS the NFT endpoint
-                        opa_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
+                            neg_loss = neg_loss * 0.0   # ablation: positive-branch only
+                        if opa_target_mode == "aux":
+                            # Ablation (target replacement vs auxiliary): instead of REPLACING
+                            # the NFT endpoint with the refined target, keep the vanilla-NFT loss (predict the
+                            # UN-refined rollout endpoint x_i = latents_clean) and ADD the reward-gradient
+                            # displacement (pos_loss/neg_loss above, which pull toward the refined y±) as a
+                            # SEPARATE, scale-matched auxiliary term weighted by opa_aux_lambda. Tests whether
+                            # OPSD helps because it is a target replacement, or merely an aux reward regularizer.
+                            # Scale match: identical |·|-normalization (/wf, clip 1e-5) and *adv_clip_max as the
+                            # policy term, so opa_aux_lambda=1 makes the aux comparable to the main NFT loss.
+                            xi_tgt = train_sample_batch["latents_clean"].float()
+                            with torch.no_grad():
+                                wf_p0 = torch.abs(y_pos.double() - xi_tgt.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                                wf_n0 = torch.abs(y_neg.double() - xi_tgt.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                            # Vanilla NFT loss toward the un-refined endpoint x_i: no accept-gating (there is
+                            # no ascended target here to certify), unlike the reward-target aux term below.
+                            pos_main = ((y_pos - xi_tgt) ** 2 / wf_p0).mean(dim=rd)
+                            neg_main = ((y_neg - xi_tgt) ** 2 / wf_n0).mean(dim=rd)
+                            if not ri_opa_dual_neg:
+                                neg_main = neg_main * 0.0
+                            main_policy = (r1 * pos_main + (1.0 - r1) * neg_main).mean() * config.train.adv_clip_max
+                            aux_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
+                            opa_policy = main_policy + opa_aux_lambda * aux_policy
+                        else:  # "replace" (method default): the refined target IS the NFT endpoint
+                            opa_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
                     # Canonical OPSD uses only target fitting.  A frozen-base prediction
                     # MSE can be tried as an optional FlowGRPO-style stabilizer, but the
                     # tested coefficient (1e-4) had no measurable effect on the result.

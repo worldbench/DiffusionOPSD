@@ -42,10 +42,7 @@ rewards = [
   # ImageReward itself with --no-deps as documented in README.md.
   "timm>=1.0",
 ]
-dev = [
-  "pytest>=8.2",
-  "ruff>=0.8",
-]
+
 [project.urls]
 Homepage = "https://diffusionopsd.github.io/"
 Documentation = "https://diffusionopsd.github.io/"
@@ -54,6 +51,9 @@ Repository = "https://github.com/worldbench/DiffusionOPSD"
 [tool.setuptools]
 packages = ["diffusionopsd", "diffusionopsd.diffusers_patch"]
 package-dir = {diffusionopsd = "src"}
+
+[tool.setuptools.package-data]
+diffusionopsd = ["assets/*.txt"]
 
 [tool.ruff]
 line-length = 120

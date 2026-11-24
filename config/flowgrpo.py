@@ -1,9 +1,9 @@
-"""Paper-matched SD3.5-M FlowGRPO control configuration.
+"""Paper-matched SD3.5-M FlowGRPO configurations for the seven public rewards.
 
-The manuscript includes one locally trained, reward-matched SD3.5-M
-FlowGRPO CLIPScore run in the training-dynamics analysis and uses the same
-configuration for the short efficiency profile. The main-table SD3.5-M
-FlowGRPO row remains the upstream public-checkpoint reference.
+Aligns the SDE rollout (``solver="flow"``, ``noise_level=0.7``), PPO clip range
+(``1e-4``), two optimizer updates per rollout, and KL-to-base regularizer
+(``train.beta=0.04``, overridable via ``--config.train.beta``) with upstream
+Flow-GRPO on SD3.5-Medium.
 """
 
 from __future__ import annotations
@@ -16,6 +16,15 @@ import ml_collections
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_REWARDS = (
+    "hpsv2",
+    "clipscore",
+    "pickscore",
+    "aesthetic",
+    "imagereward",
+    "hpsv3",
+    "deqa",
+)
 
 
 def _load_api():
@@ -31,12 +40,20 @@ API = _load_api()
 
 
 def get_config(name: str):
-    """Return the matched ``sd35_clipscore`` FlowGRPO control."""
+    """Return ``sd35_<reward>`` (or ``sd3_<reward>``) for any public reward."""
 
-    if name not in {"sd35_clipscore", "sd3_clipscore"}:
+    if name.startswith("sd35_"):
+        reward = name[len("sd35_"):]
+    elif name.startswith("sd3_"):
+        reward = name[len("sd3_"):]
+    else:
         raise ValueError(
-            "The paper-matched SD3.5-M FlowGRPO control is sd35_clipscore; "
-            f"got {name!r}"
+            f"Expected sd35_<reward> or sd3_<reward>, got {name!r}"
+        )
+    if reward not in PUBLIC_REWARDS:
+        raise ValueError(
+            f"Unsupported SD3.5-M FlowGRPO public reward: {reward!r} "
+            f"(expected one of {', '.join(PUBLIC_REWARDS)})"
         )
     n_gpus = int(
         os.environ.get(
@@ -44,15 +61,17 @@ def get_config(name: str):
             os.environ.get("PUBLIC_N_GPUS", "8"),
         )
     )
-    config = API.sd3_reward_config("clipscore", dataset="pickscore", n_gpus=n_gpus)
+    config = API.sd3_reward_config(reward, dataset="pickscore", n_gpus=n_gpus)
     config.dataset = str(ROOT / "data" / "pickapic")
 
     # FlowGRPO needs non-degenerate SDE transition densities and trains on all
     # transitions. Two optimizer updates are made during one replay pass.
+    # Default KL weight matches upstream Flow-GRPO on SD3.5-M (beta=0.04);
+    # pass --config.train.beta=0.0 for the pure-PPO KL-free ablation.
     config.sample.solver = "flow"
     config.sample.deterministic = False
     config.sample.noise_level = 0.7
-    config.train.beta = 0.0
+    config.train.beta = 0.04
     config.train.timestep_fraction = 1.0
     optimizer_updates_per_rollout = 2
     num_train_batches = (
@@ -80,7 +99,7 @@ def get_config(name: str):
     config.num_epochs = 50
     config.save_freq = 10
     config.eval_freq = 0
-    config.run_name = "flowgrpo_sd35_clipscore"
-    config.save_dir = str(ROOT / "outputs" / "flowgrpo" / "sd35_clipscore")
+    config.run_name = f"flowgrpo_sd35_{reward}"
+    config.save_dir = str(ROOT / "outputs" / "flowgrpo" / f"sd35_{reward}")
     config.logdir = str(ROOT / "outputs" / "wandb")
     return config

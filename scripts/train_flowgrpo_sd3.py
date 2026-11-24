@@ -1,19 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Flow-GRPO baseline on SD3.5-Medium — matched local control and efficiency profiler.
+# Flow-GRPO baseline on SD3.5-Medium (all seven public rewards).
 #
-# This is a MINIMAL, faithful Flow-GRPO compute graph. It was FIRST written for the §6 efficiency
-# profiler (which measures peak-VRAM / time / optimizer-step — properties of the graph SHAPE:
-# rollout + reward + advantage + PPO-clip backward), and PROFILE=1 still restricts it to a handful
-# of steps with checkpointing disabled.
-#
-# The paper's SD3.5-M main-table FlowGRPO reference row retains its released checkpoint;
-# this trainer supplies the locally matched control used for efficiency analysis. Without
-# PROFILE, the full path runs: per-epoch save_ckpt at save_freq, checkpoint resume,
-# metrics.jsonl, run_done.json — the same scaffolding as train_nft_sd3.py. It is NOT separately
-# convergence-tuned: optimizer/LR/LoRA/reward come from the shared frozen main-table config
-# and the only Flow-GRPO-specific knobs are the SDE rollout
-# (solver='flow', deterministic=False, noise_level=eta) and the PPO clip range.
+# Implements the Flow-GRPO SDE rollout + PPO-clip + reference-KL objective on the shared SD3.5-M
+# pipeline / LoRA / DDP / AdamW / reward scaffolding of ``train_nft_sd3.py``, plus the
+# ``diffusionopsd.profiling`` harness (env PROFILE=1). Without PROFILE, the full path runs:
+# per-epoch save_ckpt at save_freq, checkpoint resume, metrics.jsonl, and run_done.json.
+# Optimizer/LR/LoRA/reward come from the shared main-table config, while Flow-GRPO-specific knobs
+# follow upstream Flow-GRPO: SDE rollout (solver='flow', deterministic=False, noise_level=0.7),
+# PPO clip range (1e-4), two optimizer updates per rollout, and SDE-mean reference KL
+# (default config.train.beta=0.04, overridable via --config.train.beta).
 #
 # It ports the model-agnostic Flow-GRPO pieces of ``train_flowgrpo_zimage.py`` (PerPromptStatTracker
 # group-relative advantage + PPO-clip loss on per-step SDE log-probs) onto the SD3.5-M pipeline / LoRA
@@ -667,9 +663,10 @@ def main(_):
                         v_theta = sd3_velocity(transformer_ddp, z_t, sigma_j, embeds, pooled_embeds)  # policy velocity (grad)
 
                     # Recompute log pi_new for the SAME stored transition (action = z_next fixed).
-                    _znext, _x0, logp_new = flow_grpo_step(
+                    _znext, _x0, logp_new, prev_sample_mean, std_dev_t = flow_grpo_step(
                         model_output=v_theta.float(), latents=z_t, eta=fg_noise_level,
-                        sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next)
+                        sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next,
+                        return_kl_stats=True)
 
                     ratio = torch.exp(logp_new - logp_old)
                     adv_clip = torch.clamp(adv_j, -config.train.adv_clip_max, config.train.adv_clip_max)
@@ -688,13 +685,20 @@ def main(_):
                         "adv_abs": adv_clip.abs().mean().detach(),
                     }
 
-                    # Optional KL-to-frozen-base regularizer (config.train.beta; 0 = pure PPO clip).
+                    # Official Flow-GRPO KL-to-frozen-base regularizer (config.train.beta; 0 = pure PPO clip).
                     if config.train.beta > 0:
                         with torch.no_grad(), torch_autocast(enabled=enable_amp, dtype=mixed_precision_dtype):
                             with transformer_ddp.module.disable_adapter():
                                 v_base = sd3_velocity(transformer_ddp, z_t, sigma_j, embeds, pooled_embeds)
                             transformer_ddp.module.set_adapter("default")
-                        kl_base = ((v_theta.float() - v_base.float()) ** 2).mean(dim=tuple(range(1, z_t.ndim)))
+                            _, _, _, prev_sample_mean_ref, _ = flow_grpo_step(
+                                model_output=v_base.float(), latents=z_t, eta=fg_noise_level,
+                                sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next,
+                                return_kl_stats=True)
+                        kl_base = (
+                            ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(dim=tuple(range(1, z_t.ndim)))
+                            / (2.0 * std_dev_t ** 2)
+                        )
                         loss = loss + config.train.beta * kl_base.mean()
                         loss_terms["kl_base"] = kl_base.mean().detach()
                     loss_terms["total_loss"] = loss.detach()

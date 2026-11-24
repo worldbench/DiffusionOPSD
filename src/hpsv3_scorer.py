@@ -8,11 +8,11 @@ reward is differentiable w.r.t. the input image and can drive OPA's reward-gradi
 Design:
 - Load `HPSv3RewardInferencer(differentiable=True)` (Qwen2-VL-7B + ranknet, output_dim=2, use_special_tokens).
 - Image resolution is FIXED by the model (max_pixels=min_pixels=256*28*28 -> 448x448 -> grid [1,32,32], 256
-  image tokens) regardless of content, so the tokenized text (input_ids/attention_mask/image_grid_thw) is
-  identical for a given prompt set. We therefore build the text batch via the official `prepare_batch` with a
-  dummy PIL image (correct tokenization), then OVERRIDE `pixel_values` with the differentiable per-image
-  `preprocess_tensor(img01, do_rescale=False)` output. This public path applies the official CLIP
-  normalization defaults; the private `_preprocess` path does not. Text correctness and image grad remain.
+  image tokens) regardless of content. Build the batch from the actual RGB8/PIL images using official
+  `prepare_batch`, retaining its exact forward pixel values, and attach the public differentiable
+  `preprocess_tensor(img01, do_rescale=False)` gradient via a zero-valued straight-through term.
+- Keep `rm_head` in `eval()` mode so the ranknet head's Dropout(0.05) stays deterministic while the
+  frozen 7B backbone uses `train()` to enable gradient checkpointing.
 - reward = model(**batch)["logits"][:, 0]  (mu).
 """
 
@@ -51,23 +51,23 @@ class HPSv3Scorer(torch.nn.Module):
         # --- MEMORY: gradient-checkpoint the 7B backbone. The OPA reward-ascent needs grad w.r.t. the
         # input IMAGE through the frozen 7B, so without checkpointing the full 7B forward activations are
         # retained for the backward -> CUDA OOM next to SD3 (opa_mb=1 alone is insufficient for 7B).
-        # Params are frozen and this model has attention_dropout=0 + no BN, so train() (needed to activate
-        # HF's checkpointing gate) is numerically equivalent to eval() for the reward. ---
+        # The backbone needs train() to activate HF's checkpointing gate. The native ranknet reward head
+        # has Dropout(0.05), so keep that head in eval mode to retain the official deterministic reward. ---
         try:
             self.inf.model.config.use_cache = False
             self.inf.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-            self.inf.model.train()  # activate ckpt gate; params frozen + dropout=0 -> reward unchanged
+            self.inf.model.train()  # activate ckpt gate; params frozen + backbone dropout=0
         except Exception:
             self.inf.model.eval()
+        self.inf.model.rm_head.eval()
         self.ip = self.inf.processor.image_processor
-        self._dummy = Image.new("RGB", (_FIXED_HW, _FIXED_HW))
 
     def _diff_pixel_values(self, images01: torch.Tensor):
         """Per-image differentiable preprocess -> (pixel_values, image_grid_thw). images01: [B,3,H,W] in [0,1].
         The tensor processor conflates batch with the temporal axis, so call it PER image and concat."""
         # The model FIXES the input grid at 256*28*28 px -> 448x448 (14-px patch, 2x2 merge -> 16x16 = 256
-        # image tokens, matching the dummy-image tokenization in prepare_batch). Feeding the raw rollout
-        # resolution (e.g. 512) makes the differentiable smart_resize compute a mismatched grid (504) that the
+        # image tokens, matching the tokenization in prepare_batch). Feeding the raw rollout resolution
+        # (e.g. 512) makes the differentiable smart_resize compute a mismatched grid (504) that the
         # patchify view can't reshape -> RuntimeError. Resize to the fixed 448 here (differentiable bicubic).
         if images01.shape[-1] != _FIXED_HW or images01.shape[-2] != _FIXED_HW:
             images01 = torch.nn.functional.interpolate(
@@ -90,11 +90,20 @@ class HPSv3Scorer(torch.nn.Module):
             images01 = images01.unsqueeze(0)
         images01 = images01.to(self.device)
         B = images01.shape[0]
-        # official text/tokenization with dummy images (image content irrelevant -> replaced below)
-        batch = self.inf.prepare_batch([self._dummy] * B, prompts)
+        if images01.ndim != 4 or images01.shape[1] != 3 or B == 0 or len(prompts) != B:
+            raise ValueError("HPSv3 expects one prompt per RGB image")
+        if not torch.isfinite(images01).all():
+            raise ValueError("Nonfinite HPSv3 evaluation pixels")
+        pixels = (images01.detach().float().cpu().clamp(0, 1) * 255).round().to(torch.uint8)
+        pil_images = [Image.fromarray(item.permute(1, 2, 0).numpy()) for item in pixels]
+        batch = self.inf.prepare_batch(pil_images, prompts)
         pv, grid = self._diff_pixel_values(images01)
-        batch["pixel_values"] = pv.to(self.device)
-        batch["image_grid_thw"] = grid.to(self.device)
+        official_pixels = batch["pixel_values"].to(device=self.device, dtype=self.dtype)
+        official_grid = batch["image_grid_thw"].to(self.device)
+        if official_pixels.shape != pv.shape or not torch.equal(official_grid, grid.to(self.device)):
+            raise ValueError("Official and differentiable HPSv3 image grids differ")
+        # Exact official forward values; the tensor processor supplies the backward surrogate.
+        batch["pixel_values"] = official_pixels + (pv - pv.detach())
         rewards = self.inf.model(return_dict=True, **batch)["logits"]  # [B, 2] = (mu, sigma)
         return rewards[:, 0].float()
 
@@ -102,6 +111,27 @@ class HPSv3Scorer(torch.nn.Module):
     # K-repeat rollout batch (e.g. 24 imgs) through the 7B VLM at once OOMs next to SD3; process CHUNK at a
     # time. (The OPA ascent uses opa_mb=1 + grad-checkpointing for the differentiable path separately.)
     HPSV3_FWD_CHUNK = int(os.environ.get("HPSV3_FWD_CHUNK", "4"))
+
+    @torch.no_grad()
+    def official_scores(self, images: torch.Tensor, prompts: Sequence[str]) -> torch.Tensor:
+        """Official scalar API on the same RGB8 pixels written by the paper evaluator."""
+        if images.ndim == 3:
+            images = images.unsqueeze(0)
+        prompts = [prompts] if isinstance(prompts, str) else list(prompts)
+        if images.ndim != 4 or images.shape[1] != 3 or images.shape[0] == 0 or len(prompts) != images.shape[0]:
+            raise ValueError("HPSv3 expects one prompt per RGB image")
+        if not torch.isfinite(images).all():
+            raise ValueError("Nonfinite HPSv3 evaluation pixels")
+        pixels = (images.detach().float().cpu().clamp(0, 1) * 255).round().to(torch.uint8)
+        pil_images = [Image.fromarray(item.permute(1, 2, 0).numpy()) for item in pixels]
+        outputs = []
+        for start in range(0, len(prompts), self.HPSV3_FWD_CHUNK):
+            logits = self.inf.reward(
+                prompts=prompts[start:start + self.HPSV3_FWD_CHUNK],
+                image_paths=pil_images[start:start + self.HPSV3_FWD_CHUNK],
+            )
+            outputs.append(logits[:, 0].float())
+        return torch.cat(outputs)
 
     @torch.no_grad()
     def __call__(self, images: torch.Tensor, prompts: Sequence[str]) -> torch.Tensor:

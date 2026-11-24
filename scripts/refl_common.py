@@ -38,6 +38,7 @@ REWARDS = (
     "imagereward",
     "hpsv3",
     "deqa",
+    "multi_open3",
 )
 ZIMAGE_DIFF_BRIDGE_REWARDS = {"hpsv3", "deqa"}
 EVAL_SCORE_BATCH_ONE_REWARDS = {"hpsv3", "deqa"}

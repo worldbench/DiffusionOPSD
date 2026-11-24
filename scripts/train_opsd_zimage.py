@@ -57,7 +57,12 @@ from diffusionopsd.experiment_io import (
 )
 from diffusionopsd.metrics import install_wandb_jsonl_tee
 from ml_collections import config_flags
-from diffusionopsd.opsd_v2 import apply_opsd_v2, validate_query_prefix
+from diffusionopsd.opsd_v2 import (
+    apply_opsd_v2,
+    is_single_branch_exact,
+    single_branch_opsd_loss,
+    validate_query_prefix,
+)
 from torch.cuda.amp import GradScaler, autocast as torch_autocast
 tqdm = partial(tqdm.tqdm, dynamic_ncols=True)
 
@@ -470,6 +475,7 @@ def main(_):
 
     apply_opsd_v2(config, backbone="zimage", policy_world_size=world_size)
     query_prefix = validate_query_prefix(config, backbone="zimage")
+    single_branch_exact = is_single_branch_exact(config, backbone="zimage")
 
     unique_id = datetime.datetime.now().strftime("%Y.%m.%d_%H.%M.%S")
     config.run_name = (config.run_name + "_" + unique_id) if config.run_name else unique_id
@@ -525,7 +531,8 @@ def main(_):
             "Use the canonical no-cert path opa_cert=0.")
     if is_main_process(rank):
         logger.info(f"[OPA] opa={int(ri_opa)} reward={opa_kind} dir_mode={opa_dir_mode} cert={int(ri_opa_cert)} "
-                    f"dual_neg={int(ri_opa_dual_neg)} rho={opa_rho} n_ascent={opa_n_ascent} eta={opa_eta} "
+                    f"dual_neg={int(ri_opa_dual_neg)} single_branch={int(single_branch_exact)} "
+                    f"rho={opa_rho} n_ascent={opa_n_ascent} eta={opa_eta} "
                     f"query_sigma={opa_query_sigma} mb={opa_mb}")
 
     mixed_precision_dtype = None
@@ -831,9 +838,9 @@ def main(_):
         latents_clean_local = collated_samples["latents_clean"]
         Bn = latents_clean_local.shape[0]
         opa_yp = latents_clean_local.clone()
-        opa_ym = latents_clean_local.clone()
+        opa_ym = None if single_branch_exact else latents_clean_local.clone()
         opa_ap = torch.zeros(Bn, device=device)
-        opa_am = torch.zeros(Bn, device=device)
+        opa_am = None if single_branch_exact else torch.zeros(Bn, device=device)
         opa_res = torch.zeros(Bn, device=device)
         sig_q = float(collated_samples["opa_sig_q"][0].item())
         rs_q = collated_samples["opa_z_q"]
@@ -863,13 +870,14 @@ def main(_):
                 profiling.reward_bwd_inc()  # §6: the shared y0 reward-gradient backward
             y_plus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
                                   +1.0, opa_dir_mode, xi, first_grad=opa_g0)
-            y_minus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
-                                   -1.0, opa_dir_mode, xi, first_grad=opa_g0)
-            # no-cert fast path: accept both dual targets directly.
             opa_ap[s:e] = 1.0
-            opa_am[s:e] = 1.0
             opa_yp[s:e] = y_plus.to(opa_yp.dtype)
-            opa_ym[s:e] = y_minus.to(opa_ym.dtype)
+            if not single_branch_exact:
+                y_minus = _opa_tr_step(pipeline, ri_scorer, opa_kind, y0, prm, opa_rho, opa_n_ascent, opa_eta,
+                                       -1.0, opa_dir_mode, xi, first_grad=opa_g0)
+                # no-cert fast path: accept both dual targets directly.
+                opa_am[s:e] = 1.0
+                opa_ym[s:e] = y_minus.to(opa_ym.dtype)
             opa_res[s:e] = (y_plus - y0).flatten(1).norm(dim=1) / (y0.flatten(1).norm(dim=1) + 1e-8)
         transformer_ddp.module.set_adapter("default")
         if query_prefix:
@@ -884,12 +892,14 @@ def main(_):
                            f"reward_{opa_kind}": float(anchor_scores.mean()),
                            "reward_avg": float(anchor_scores.mean())}, step=global_step)
         collated_samples["opa_y_plus"] = opa_yp
-        collated_samples["opa_y_minus"] = opa_ym
         collated_samples["opa_acc_plus"] = opa_ap
-        collated_samples["opa_acc_minus"] = opa_am
+        if not single_branch_exact:
+            collated_samples["opa_y_minus"] = opa_ym
+            collated_samples["opa_acc_minus"] = opa_am
         if is_main_process(rank):
             wandb.log({"opa_kq_sigma": sig_q, "opa_acc_plus": float(opa_ap.mean()),
-                       "opa_acc_minus": float(opa_am.mean()), "opa_delta_res": float(opa_res.mean())}, step=global_step)
+                       "opa_acc_minus": float(opa_ap.mean() if single_branch_exact else opa_am.mean()),
+                       "opa_delta_res": float(opa_res.mean())}, step=global_step)
 
         del collated_samples["rewards"]
         del collated_samples["prompt_ids"]
@@ -920,12 +930,8 @@ def main(_):
                 embeds_list = [epoch_prompt_embeds[int(k)] for k in batch["embed_idx"].tolist()]
                 zq = batch["opa_z_q"].float()
                 y_plus = batch["opa_y_plus"].float()
-                y_minus = batch["opa_y_minus"].float()
                 acc_p = batch["opa_acc_plus"].float()
-                acc_m = batch["opa_acc_minus"].float()
                 sig_q = float(batch["opa_sig_q"][0].item())
-                adv = batch["advantages"]
-                adv = (adv[:, 0] if adv.ndim > 1 else adv).float()
 
                 with torch_autocast(enabled=enable_amp, dtype=mixed_precision_dtype):
                     transformer_ddp.module.set_adapter("old")
@@ -936,22 +942,32 @@ def main(_):
 
                 v_old_q = v_old_q.float()
                 v_pos = config.beta * v_theta_q.float() + (1 - config.beta) * v_old_q
-                v_neg = (1.0 + config.beta) * v_old_q - config.beta * v_theta_q.float()
                 y_pos = zq - sig_q * v_pos                                          # SIGN: v=-v_raw
-                y_neg = zq - sig_q * v_neg
-                rd = tuple(range(1, y_pos.ndim))
-                adv_clip = torch.clamp(adv, -config.train.adv_clip_max, config.train.adv_clip_max)
-                r1 = torch.clamp((adv_clip / config.train.adv_clip_max) / 2.0 + 0.5, 0, 1)
-                with torch.no_grad():
-                    wf_p = torch.abs(y_pos.double() - y_plus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                    wf_n = torch.abs(y_neg.double() - y_minus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
-                accp = acc_p.view(-1, *([1] * (y_pos.ndim - 1)))
-                accm = acc_m.view(-1, *([1] * (y_pos.ndim - 1)))
-                pos_loss = (accp * (y_pos - y_plus) ** 2 / wf_p).mean(dim=rd)
-                neg_loss = (accm * (y_neg - y_minus) ** 2 / wf_n).mean(dim=rd)
-                if not ri_opa_dual_neg:
-                    neg_loss = neg_loss * 0.0
-                opa_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
+                if single_branch_exact:
+                    # Exact single-branch DiffusionOPSD* loss (Eq. 14): neg_loss == pos_loss by symmetry.
+                    opa_policy, pos_loss = single_branch_opsd_loss(y_pos, y_plus, config.train.adv_clip_max)
+                    neg_loss = pos_loss
+                    acc_m = acc_p
+                else:
+                    y_minus = batch["opa_y_minus"].float()
+                    acc_m = batch["opa_acc_minus"].float()
+                    adv = batch["advantages"]
+                    adv = (adv[:, 0] if adv.ndim > 1 else adv).float()
+                    v_neg = (1.0 + config.beta) * v_old_q - config.beta * v_theta_q.float()
+                    y_neg = zq - sig_q * v_neg
+                    rd = tuple(range(1, y_pos.ndim))
+                    adv_clip = torch.clamp(adv, -config.train.adv_clip_max, config.train.adv_clip_max)
+                    r1 = torch.clamp((adv_clip / config.train.adv_clip_max) / 2.0 + 0.5, 0, 1)
+                    with torch.no_grad():
+                        wf_p = torch.abs(y_pos.double() - y_plus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                        wf_n = torch.abs(y_neg.double() - y_minus.double()).mean(dim=rd, keepdim=True).clip(min=1e-5)
+                    accp = acc_p.view(-1, *([1] * (y_pos.ndim - 1)))
+                    accm = acc_m.view(-1, *([1] * (y_pos.ndim - 1)))
+                    pos_loss = (accp * (y_pos - y_plus) ** 2 / wf_p).mean(dim=rd)
+                    neg_loss = (accm * (y_neg - y_minus) ** 2 / wf_n).mean(dim=rd)
+                    if not ri_opa_dual_neg:
+                        neg_loss = neg_loss * 0.0
+                    opa_policy = (r1 * pos_loss + (1.0 - r1) * neg_loss).mean() * config.train.adv_clip_max
                 # Canonical OPSD uses only target fitting.  A frozen-base prediction
                 # MSE can be tried as an optional FlowGRPO-style stabilizer, but the
                 # tested coefficient (1e-4) had no measurable effect on the result.

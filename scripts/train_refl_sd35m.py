@@ -186,6 +186,11 @@ def _encode_update_cache(pipeline, local_micro_batches, device, dtype):
 def _score_images_eval(scorer, reward: str, images: torch.Tensor, prompts):
     """Paper evaluator's frozen forward scorer path (not the training gradient path)."""
     with torch.no_grad():
+        if reward == "hpsv3":
+            return scorer.official_scores(images, prompts).float()
+        if reward == "multi_open3":
+            # Native Open3 training objective: PickScore/26 + CLIPScore + HPSv2.1.
+            return runtime._reward_scores_grad(scorer, reward, images, prompts).float()
         if reward == "pickscore":
             from PIL import Image
             arrays = (images * 255).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
@@ -196,7 +201,7 @@ def _score_images_eval(scorer, reward: str, images: torch.Tensor, prompts):
             return scorer(pixels).float()
         if reward == "imagereward":
             return scorer(prompts, images).float()
-        if reward in {"clipscore", "hpsv2", "hpsv3", "deqa"}:
+        if reward in {"clipscore", "hpsv2", "deqa"}:
             return scorer(images, prompts).float()
         raise ValueError(f"unsupported canonical eval reward: {reward}")
 

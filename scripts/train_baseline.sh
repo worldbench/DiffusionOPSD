@@ -4,7 +4,6 @@ set -euo pipefail
 if [[ $# -lt 3 ]]; then
   echo "Usage: bash scripts/train_baseline.sh <nft|flowgrpo> <sd35|zimage> <reward> [extra config flags...]" >&2
   echo "Public rewards: hpsv2, clipscore, pickscore, aesthetic, imagereward, hpsv3, deqa" >&2
-  echo "The paper-matched SD3.5-M FlowGRPO control supports clipscore only." >&2
   exit 2
 fi
 
@@ -28,12 +27,8 @@ case "$METHOD/$BACKBONE" in
     CONFIG="config/zimage.py:zimg_nft_${REWARD}"
     ;;
   flowgrpo/sd35)
-    [[ "$REWARD" == "clipscore" ]] || {
-      echo "The paper-matched SD3.5-M FlowGRPO control is CLIPScore only." >&2
-      exit 2
-    }
     SCRIPT=scripts/train_flowgrpo_sd3.py
-    CONFIG=config/flowgrpo.py:sd35_clipscore
+    CONFIG="config/flowgrpo.py:sd35_${REWARD}"
     ;;
   flowgrpo/zimage)
     SCRIPT=scripts/train_flowgrpo_zimage.py

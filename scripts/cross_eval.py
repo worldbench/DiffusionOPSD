@@ -61,10 +61,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--images_dir", default="", help="Optional directory for generated PNGs and prompts.jsonl.")
     p.add_argument("--model", default=os.environ.get("MODEL_PATH", ""),
                    help="Base SD3.5 pipeline path. Defaults to $MODEL_PATH, else config.pretrained.model.")
-    p.add_argument("--prompts", default="", help="Held-out prompts .txt (one per line). Default: <config.dataset>/test.txt.")
+    p.add_argument("--prompts", default="", help="Held-out prompts .txt (one per line) or .jsonl (with 'prompt' key). Default: <config.dataset>/test.txt.")
     p.add_argument("--prompt_set_name", default="", help="Human-readable prompt-set tag recorded in the JSON, e.g. pickscore_test or drawbench_test.")
     p.add_argument("--protocol_name", default="", help="Evaluation protocol tag recorded in the JSON, e.g. current_flow40 or table1_drawbench_flow40.")
-    p.add_argument("--rewards", default="", help="Comma-separated Y scorers. Default: the standard SD3-env set.")
+    p.add_argument("--rewards", default="", help="Comma-separated Y scorers, or 'none' to generate images only. Default: the standard SD3-env set.")
     p.add_argument("--num_steps", type=int, default=40, help="Eval sampler steps (training eval uses 40).")
     p.add_argument("--sampler", default="flow", choices=["flow", "dpm2", "dpm1", "ddim", "dance"],
                    help="Sampler. Training eval_fn hardcodes 'flow' (deterministic); default matches it.")
@@ -149,8 +149,11 @@ def build_pipeline(
 
 
 def load_prompts(path: str, n_prompts: int) -> List[str]:
-    with open(path, "r") as f:
-        prompts = [line.strip() for line in f.readlines() if line.strip()]
+    with open(path, "r", encoding="utf-8") as f:
+        if path.endswith(".jsonl"):
+            prompts = [str(json.loads(line)["prompt"]) for line in f if line.strip()]
+        else:
+            prompts = [line.strip() for line in f.readlines() if line.strip()]
     if n_prompts and n_prompts > 0:
         prompts = prompts[:n_prompts]  # deterministic subset (first N) so every ckpt uses the same set
     return prompts
@@ -345,7 +348,11 @@ def main() -> None:
     config = load_config(args.config_file, args.config)
     model_path = args.model or config.pretrained.model
     prompts_path = args.prompts or os.path.join(config.dataset, "test.txt")
-    reward_names = [r.strip() for r in args.rewards.split(",") if r.strip()] or list(DEFAULT_Y_REWARDS)
+    raw_rewards = args.rewards.strip()
+    if raw_rewards.lower() == "none":
+        reward_names = []
+    else:
+        reward_names = [r.strip() for r in raw_rewards.split(",") if r.strip()] or list(DEFAULT_Y_REWARDS)
     train_reward = ",".join(config.reward_fn.keys())
 
     autocast_dtype: Optional[torch.dtype] = None
@@ -384,10 +391,13 @@ def main() -> None:
 
     per_image_out: Optional[Dict[str, List[Optional[float]]]] = {} if args.dump_per_image else None
     score_batch_size = args.score_batch_size if args.score_batch_size > 0 else args.batch_size
-    scores, score_stats = score_all(
-        images_cpu, prompts, reward_names, device, score_batch_size, args.pickscore_scale,
-        per_image_out=per_image_out,
-    )
+    if reward_names:
+        scores, score_stats = score_all(
+            images_cpu, prompts, reward_names, device, score_batch_size, args.pickscore_scale,
+            per_image_out=per_image_out,
+        )
+    else:
+        scores, score_stats = {}, {}
 
     guidance_scale = args.guidance_scale if args.guidance_scale >= 0 else float(config.sample.guidance_scale)
     record = {

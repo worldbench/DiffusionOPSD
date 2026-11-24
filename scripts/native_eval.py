@@ -67,11 +67,11 @@ def parse_args() -> argparse.Namespace:
                         "delta added. Unset => base model, path byte-identical to today.")
     p.add_argument("--out", required=True, help="Output result.json path.")
     p.add_argument("--images_dir", default="", help="Optional dir for generated PNGs + prompts.jsonl.")
-    p.add_argument("--prompts", required=True, help="Prompt .txt (one per line).")
+    p.add_argument("--prompts", required=True, help="Prompt .txt (one per line) or .jsonl (with 'prompt' key).")
     p.add_argument("--prompt_set_name", default="drawbench", help="Prompt-set tag recorded in JSON.")
     p.add_argument("--protocol_name", default="", help="Protocol tag recorded in JSON.")
     p.add_argument("--rewards", default="pickscore,clipscore,hpsv2,aesthetic,imagereward",
-                   help="Comma-separated public reward scorers.")
+                   help="Comma-separated public reward scorers, or 'none' to generate images only.")
     p.add_argument("--n_prompts", type=int, default=0, help="Number of prompts from --start_idx (0 => to end).")
     p.add_argument("--start_idx", type=int, default=0, help="Prompt offset — for data-parallel sharding across GPUs.")
     p.add_argument("--seed", type=int, default=42, help="Fixed per-batch latent seed.")
@@ -233,7 +233,8 @@ def main() -> None:
     batch_size = args.batch_size if args.batch_size > 0 else spec["batch_size"]
     dtype_name = args.dtype if args.dtype != "auto" else spec["dtype"]
     dtype = torch.float16 if dtype_name == "fp16" else torch.bfloat16
-    reward_names = [r.strip() for r in args.rewards.split(",") if r.strip()]
+    raw_rewards = args.rewards.strip()
+    reward_names = [] if raw_rewards.lower() == "none" else [r.strip() for r in raw_rewards.split(",") if r.strip()]
 
     all_prompts = cross_eval.load_prompts(args.prompts, 0)
     end = args.start_idx + args.n_prompts if args.n_prompts > 0 else len(all_prompts)
@@ -264,11 +265,14 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     per_image: Optional[dict] = {} if args.per_image_json else None
-    scores, score_stats = cross_eval.score_all(
-        images_cpu, prompts, reward_names, device, batch_size=args.score_batch_size,
-        pickscore_scale=args.pickscore_scale,
-        per_image_out=per_image,  # None => score_all skips the per-image column (unchanged path)
-    )
+    if reward_names:
+        scores, score_stats = cross_eval.score_all(
+            images_cpu, prompts, reward_names, device, batch_size=args.score_batch_size,
+            pickscore_scale=args.pickscore_scale,
+            per_image_out=per_image,  # None => score_all skips the per-image column (unchanged path)
+        )
+    else:
+        scores, score_stats = {}, {}
 
     record = {
         "pipeline": args.pipeline,

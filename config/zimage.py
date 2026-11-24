@@ -143,7 +143,8 @@ def zimg_flowgrpo(reward: str = "hpsv2", n_gpus: int = 8):
     config.sample.deterministic = False
     config.sample.solver = "flow_sde"
     config.sample.noise_level = 0.7
-    config.train.beta = 0.0
+    # Official Flow-GRPO KL regularizer default (pass --config.train.beta=0.0 for KL-free ablation).
+    config.train.beta = 0.04
     config.train.timestep_fraction = 1.0
     num_train_batches = (
         config.sample.num_batches_per_epoch

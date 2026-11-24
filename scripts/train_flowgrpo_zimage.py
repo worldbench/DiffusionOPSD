@@ -786,9 +786,10 @@ def main(_):
                         v_theta = zimage_v(transformer_ddp, z_t, sigma_j, embeds_list)   # policy velocity (grad)
 
                     # Recompute log pi_new for the SAME stored transition (action = z_next fixed).
-                    _znext, _x0, logp_new = flow_grpo_step(
+                    _znext, _x0, logp_new, prev_sample_mean, std_dev_t = flow_grpo_step(
                         model_output=v_theta.float(), latents=z_t, eta=fg_noise_level,
-                        sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next)
+                        sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next,
+                        return_kl_stats=True)
 
                     ratio = torch.exp(logp_new - logp_old)
                     adv_clip = torch.clamp(adv_j, -config.train.adv_clip_max, config.train.adv_clip_max)
@@ -807,13 +808,20 @@ def main(_):
                         "adv_abs": adv_clip.abs().mean().detach(),
                     }
 
-                    # Optional KL-to-frozen-base regularizer (config.train.beta; 0 = pure PPO clip).
+                    # Official Flow-GRPO KL-to-frozen-base regularizer (config.train.beta; 0 = pure PPO clip).
                     if config.train.beta > 0:
                         with torch.no_grad(), torch_autocast(enabled=enable_amp, dtype=mixed_precision_dtype):
                             with transformer_ddp.module.disable_adapter():
                                 v_base = zimage_v(transformer_ddp, z_t, sigma_j, embeds_list)
                             transformer_ddp.module.set_adapter("default")
-                        kl_base = ((v_theta.float() - v_base.float()) ** 2).mean(dim=tuple(range(1, z_t.ndim)))
+                            _, _, _, prev_sample_mean_ref, _ = flow_grpo_step(
+                                model_output=v_base.float(), latents=z_t, eta=fg_noise_level,
+                                sigmas=epoch_sigmas, index=j_idx, prev_sample=z_next,
+                                return_kl_stats=True)
+                        kl_base = (
+                            ((prev_sample_mean - prev_sample_mean_ref) ** 2).mean(dim=tuple(range(1, z_t.ndim)))
+                            / (2.0 * std_dev_t ** 2)
+                        )
                         loss = loss + config.train.beta * kl_base.mean()
                         loss_terms["kl_base"] = kl_base.mean().detach()
                     loss_terms["total_loss"] = loss.detach()

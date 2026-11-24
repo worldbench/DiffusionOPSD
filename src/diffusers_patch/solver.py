@@ -97,6 +97,7 @@ def flow_grpo_step(
     index: int,
     prev_sample: torch.Tensor,
     generator: Optional[torch.Generator] = None,
+    return_kl_stats: bool = False,
 ):
     device = model_output.device
     sigma = sigmas[index].to(device)
@@ -132,6 +133,8 @@ def flow_grpo_step(
     # mean along all but batch dimension
     log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
 
+    if return_kl_stats:
+        return prev_sample, pred_original_sample, log_prob, prev_sample_mean, std_dev_t
     return prev_sample, pred_original_sample, log_prob
 
 
